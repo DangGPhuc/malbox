@@ -97,6 +97,193 @@ SUSPICIOUS_API_KEYWORDS = {
 }
 
 
+_PACKER_SECTION_NAMES = {
+    "upx0", "upx1", "upx2", ".upx",
+    ".aspack", ".adata",
+    ".nsp0", ".nsp1", ".nsp2",
+    ".mpress1", ".mpress2",
+    ".vmp0", ".vmp1", ".vmp2",
+    ".themida", ".winlice",
+    ".enigma1", ".enigma2",
+    ".petite", "pecompact", "pec1", "pec2",
+    ".yp", ".rlpack",
+}
+
+
+def assess_packing_from_entropy(
+    file_entropy: float | None,
+    pe_info: dict[str, Any] | None = None,
+    imported_dll_count: int | None = None,
+    imported_func_count: int | None = None,
+    die_detections: list[dict[str, Any]] | None = None,
+    string_count: int | None = None,
+) -> dict[str, Any]:
+    """Heuristically evaluate whether a binary appears packed based on entropy and PE traits."""
+    if file_entropy is None:
+        return {
+            "schema_version": "1.0",
+            "verdict": "not_applicable",
+            "packed_suspected": False,
+            "confidence": "none",
+            "score": 0,
+            "file_entropy": None,
+            "max_section_entropy": None,
+            "high_entropy_sections": [],
+            "suspicious_section_names": [],
+            "rwx_sections": [],
+            "zero_raw_expanded_sections": [],
+            "indicators": [],
+            "recommendation": "File entropy unavailable; cannot evaluate packing heuristics.",
+            "limitation": (
+                "Entropy-based packing assessment is a heuristic proposal; compressed resources or crypto tables "
+                "can raise entropy without runtime packing."
+            ),
+        }
+
+    score = 0
+    indicators: list[str] = []
+    high_entropy_sections: list[dict[str, Any]] = []
+    suspicious_names: list[str] = []
+    rwx_sections: list[str] = []
+    expanded_sections: list[str] = []
+    max_sec_ent: float | None = None
+
+    if file_entropy >= 7.2:
+        score += 3
+        indicators.append(f"Whole-file Shannon entropy is very high ({file_entropy:.4f} >= 7.20).")
+    elif file_entropy >= 6.8:
+        score += 2
+        indicators.append(f"Whole-file Shannon entropy is elevated ({file_entropy:.4f} >= 6.80).")
+    elif file_entropy >= 6.5:
+        score += 1
+        indicators.append(f"Whole-file Shannon entropy is mildly elevated ({file_entropy:.4f} >= 6.50).")
+
+    sections = pe_info.get("sections", []) if isinstance(pe_info, dict) else []
+    is_pe = bool(pe_info.get("is_pe")) if isinstance(pe_info, dict) else False
+
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        sec_name = str(sec.get("name") or "").strip()
+        sec_lower = sec_name.lower()
+        ent = sec.get("entropy")
+        raw_sz = sec.get("raw_size", 0) or 0
+        virt_sz = sec.get("virtual_size", 0) or 0
+        chars_raw = str(sec.get("characteristics") or "0x0")
+        try:
+            chars_val = int(chars_raw, 16) if chars_raw.startswith("0x") else int(chars_raw)
+        except ValueError:
+            chars_val = 0
+
+        if isinstance(ent, (int, float)):
+            max_sec_ent = ent if max_sec_ent is None else max(max_sec_ent, float(ent))
+            if ent >= 7.0:
+                high_entropy_sections.append(
+                    {"name": sec_name, "entropy": round(float(ent), 4), "raw_size": raw_sz, "virtual_size": virt_sz}
+                )
+                score += 2 if ".rsrc" not in sec_lower else 1
+                indicators.append(f"PE section '{sec_name}' has high entropy ({ent:.4f} >= 7.00).")
+
+        if sec_lower in _PACKER_SECTION_NAMES or any(tok in sec_lower for tok in ("upx", "vmp", "themida", "mpress", "aspack")):
+            suspicious_names.append(sec_name)
+            score += 3
+            indicators.append(f"PE section name '{sec_name}' matches common packer/protector naming.")
+
+        # IMAGE_SCN_MEM_EXECUTE (0x20000000) | IMAGE_SCN_MEM_WRITE (0x80000000)
+        if (chars_val & 0xA0000000) == 0xA0000000:
+            rwx_sections.append(sec_name)
+            score += 2
+            indicators.append(f"PE section '{sec_name}' is both writable and executable (RWX).")
+
+        if virt_sz > 4096 and (raw_sz == 0 or virt_sz >= raw_sz * 5):
+            expanded_sections.append(sec_name)
+            score += 2
+            indicators.append(
+                f"PE section '{sec_name}' shows large virtual expansion (raw_size={raw_sz}, virtual_size={virt_sz})."
+            )
+
+    if is_pe and imported_dll_count is not None and imported_func_count is not None:
+        if imported_dll_count <= 2 and imported_func_count <= 15 and file_entropy >= 6.4:
+            score += 2
+            indicators.append(
+                f"Sparse Import Address Table ({imported_dll_count} DLLs, {imported_func_count} functions) alongside elevated entropy."
+            )
+
+    if string_count is not None and is_pe and string_count < 40 and file_entropy >= 6.8:
+        score += 1
+        indicators.append(f"Very few extracted strings ({string_count}) alongside high entropy.")
+
+    die_packer_hits: list[str] = []
+    for det in die_detections or []:
+        if not isinstance(det, dict):
+            continue
+        dtype = str(det.get("type") or "").lower()
+        dname = str(det.get("name") or "").strip()
+        if any(k in dtype for k in ("packer", "protector", "cryptor")):
+            die_packer_hits.append(f"{det.get('type')}: {dname}")
+    if die_packer_hits:
+        score += 3
+        indicators.append(f"Detect It Easy reported packer/protector indicator(s): {', '.join(die_packer_hits[:5])}.")
+
+    if score >= 4:
+        verdict = "likely_packed"
+        packed_suspected = True
+        confidence = "high" if score >= 6 else "medium"
+        recommendation = (
+            "Binary exhibits strong packing/obfuscation indicators. Consider dynamic memory dumping / OEP tracing "
+            "or packer-specific unpacking before relying purely on static disassembly."
+        )
+    elif score >= 2:
+        verdict = "possibly_packed_or_encrypted_sections"
+        packed_suspected = True
+        confidence = "low"
+        recommendation = (
+            "Moderate entropy or structural anomalies observed (could also stem from compressed resources or static tables). "
+            "Verify against imports, strings coverage, and DIE/CAPA outputs."
+        )
+    else:
+        verdict = "not_likely_packed"
+        packed_suspected = False
+        confidence = "medium" if is_pe else "low"
+        if not indicators:
+            indicators.append(
+                f"Entropy ({file_entropy:.4f})"
+                + (f" and max section entropy ({max_sec_ent:.4f})" if max_sec_ent is not None else "")
+                + " fall within typical unpacked native compiler ranges."
+            )
+        recommendation = "Entropy and PE section metrics do not suggest aggressive packing; standard static/Ghidra analysis is appropriate."
+
+    return {
+        "schema_version": "1.0",
+        "verdict": verdict,
+        "packed_suspected": packed_suspected,
+        "confidence": confidence,
+        "score": score,
+        "file_entropy": round(float(file_entropy), 4),
+        "max_section_entropy": round(float(max_sec_ent), 4) if max_sec_ent is not None else None,
+        "high_entropy_sections": high_entropy_sections,
+        "suspicious_section_names": suspicious_names,
+        "rwx_sections": rwx_sections,
+        "zero_raw_expanded_sections": expanded_sections,
+        "indicators": indicators,
+        "recommendation": recommendation,
+        "limitation": (
+            "Entropy-based packing assessment is a heuristic proposal; compressed resources, installers, or static crypto "
+            "constants can elevate entropy without runtime packing."
+        ),
+    }
+
+
+def _read_static_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
 _TEXT_SCRIPT_EXTENSIONS = {
     ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta",
     ".py", ".sh", ".txt", ".json", ".xml", ".html", ".htm", ".csv", ".ini", ".log",
@@ -568,6 +755,57 @@ class StaticAnalyzer:
         results["capa"] = self._analyze_capa(sample_path, static_dir)
         results["yara"] = self._analyze_yara(sample_path, static_dir)
         results["detect_it_easy"] = self._analyze_die(sample_path, static_dir)
+
+        # Refine entropy-based packing assessment using full PE + imports + DIE + strings context
+        hashes_doc = _read_static_json_safe(static_dir / "hashes.json")
+        pe_doc = _read_static_json_safe(static_dir / "pe_info.json")
+        imports_doc = _read_static_json_safe(static_dir / "imports.json")
+        floss_doc = _read_static_json_safe(static_dir / "floss.json")
+        capa_doc = _read_static_json_safe(static_dir / "capa.json")
+        yara_doc = _read_static_json_safe(static_dir / "yara.json")
+        die_doc = _read_static_json_safe(static_dir / "die.json")
+
+        imported_func_count = sum(
+            len(d.get("functions", []))
+            for d in (imports_doc.get("imported_dlls") or [])
+            if isinstance(d, dict)
+        )
+        packing_assessment = assess_packing_from_entropy(
+            file_entropy=hashes_doc.get("entropy"),
+            pe_info=pe_doc or None,
+            imported_dll_count=results["file_metadata"].summary.get("imported_dll_count"),
+            imported_func_count=imported_func_count if imports_doc else None,
+            die_detections=die_doc.get("detections") if isinstance(die_doc, dict) else None,
+            string_count=floss_doc.get("total_extracted_strings") if isinstance(floss_doc, dict) else None,
+        )
+        if hashes_doc:
+            hashes_doc["packing_assessment"] = packing_assessment
+            write_json(static_dir / "hashes.json", hashes_doc)
+        if pe_doc:
+            pe_doc["packing_assessment"] = packing_assessment
+            write_json(static_dir / "pe_info.json", pe_doc)
+        results["file_metadata"].summary["packing_assessment"] = packing_assessment
+
+        # Code/signature/API/YARA malware family classification (never uses filename)
+        from collectors.family_classifier import classify_malware_family
+
+        strings_text = ""
+        strings_txt_path = static_dir / "strings.txt"
+        if strings_txt_path.is_file():
+            strings_text = strings_txt_path.read_text(encoding="utf-8", errors="replace")[:262144]
+        family_doc = classify_malware_family(
+            yara_doc=yara_doc or None,
+            pe_doc=pe_doc or None,
+            imports_doc=imports_doc or None,
+            capa_doc=capa_doc or None,
+            floss_doc=floss_doc or None,
+            die_doc=die_doc or None,
+            strings_text=strings_text,
+        )
+        write_json(static_dir / "family.json", family_doc)
+        if "static/family.json" not in results["file_metadata"].artifacts:
+            results["file_metadata"].artifacts.append("static/family.json")
+        results["file_metadata"].summary["family_attribution"] = family_doc
         return results
 
     def _analyze_metadata_and_pe(self, sample_path: Path, static_dir: Path) -> CollectorResult:
@@ -578,6 +816,7 @@ class StaticAnalyzer:
             hashes["file_type"] = ident["detected_type"]
             hashes["file_identification"] = ident
             hashes["entropy"] = compute_file_entropy(sample_path)
+            hashes["packing_assessment"] = assess_packing_from_entropy(file_entropy=hashes["entropy"])
             write_json(static_dir / "hashes.json", hashes)
             res.artifacts.append("static/hashes.json")
             res.summary.update(

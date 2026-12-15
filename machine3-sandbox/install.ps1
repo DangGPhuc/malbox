@@ -232,6 +232,12 @@ if ((Test-Path $McpExample) -and (-not (Test-Path $McpTarget))) {
     Write-Utf8NoBom -Path $McpTarget -Content $updatedMcp
     Write-Host "[OK] Generated local MCP config (UTF-8 without BOM): mcp\config.json"
 }
+$GhidraBridgeCheck = Join-Path $SandboxDir "tools\GhidraMCP\bridge_mcp_ghidra.py"
+if (-not (Test-Path $GhidraBridgeCheck)) {
+    Write-Host "[WARN] tools\GhidraMCP\bridge_mcp_ghidra.py not found (clone with -CloneGitTools or use 'malbox' offline MCP for assembly/C/function analysis)." -ForegroundColor Yellow
+} else {
+    Write-Host "[INFO] Note: 'ghidra' (GhidraMCP) requires Ghidra GUI + extension ZIP installed and HTTP server running on http://127.0.0.1:8080/; 'malbox' MCP works offline."
+}
 
 # 5. Auto-discover common tool paths only when configured path is missing on disk
 $ConfigPath = Join-Path $SandboxDir "config.json"

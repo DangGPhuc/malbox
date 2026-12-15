@@ -24,7 +24,9 @@ from collectors.common import (
     write_json,
 )
 from collectors.attack_mapping import build_attack_mapping
+from collectors.behavioral_graph import build_behavioral_graph
 from collectors.eventlog_monitor import EventLogMonitor
+from collectors.family_classifier import classify_malware_family
 from collectors.filesystem_monitor import FilesystemMonitor, ProcmonSession
 from collectors.ghidra_analysis import GhidraAnalyzer
 from collectors.memory_monitor import MemoryMonitor
@@ -189,6 +191,8 @@ def _build_report_markdown(summary: dict[str, Any], manifest: dict[str, Any]) ->
         "",
         "## 2. Static Findings",
         f"- **PE Architecture:** {static.get('architecture') or 'N/A'}",
+        f"- **File Entropy / Packing Assessment:** {static.get('file_entropy')} — `{(static.get('packing_assessment') or {}).get('verdict') or 'not_evaluated'}`",
+        f"- **Detected Family / Archetype (code/YARA):** `{(static.get('family_attribution') or {}).get('detected_family') or 'Unclassified'}` ({(static.get('family_attribution') or {}).get('family_category') or 'N/A'}, confidence={(static.get('family_attribution') or {}).get('confidence') or 'none'})",
         f"- **PE Sections:** {_fmt_metric(static.get('section_count'), statuses.get('file_metadata'))}",
         f"- **Imported DLLs:** {_fmt_metric(static.get('imported_dll_count'), statuses.get('file_metadata'))}",
         f"- **Exported Functions:** {_fmt_metric(static.get('exported_function_count'), statuses.get('file_metadata'))}",
@@ -215,7 +219,8 @@ def _build_report_markdown(summary: dict[str, Any], manifest: dict[str, Any]) ->
         f"- **Dropped/Modified Artifact Metadata Entries:** {_fmt_metric(dynamic.get('dropped_artifact_count'), statuses.get('filesystem_monitor'))}",
         "",
         "## 6. Registry Activity",
-        f"- **Registry Events:** {_fmt_metric(dynamic.get('registry_event_count'), statuses.get('registry_monitor'))}",
+        f"- **Registry Events (filtered):** {_fmt_metric(dynamic.get('registry_event_count'), statuses.get('registry_monitor'))}"
+        + (f" (OS/Tcpip noise filtered: {dynamic.get('registry_noise_filtered_count')})" if dynamic.get("registry_noise_filtered_count") else ""),
         f"- **Persistence-Related Registry Hits:** {_fmt_metric(dynamic.get('persistence_indicator_count'), statuses.get('registry_monitor'))}",
         "",
         "## 7. Memory Evidence",
@@ -268,6 +273,36 @@ def _build_report_markdown(summary: dict[str, Any], manifest: dict[str, Any]) ->
                 )
         else:
             lines.append("- No ATT&CK technique indicators or correlated behaviors mapped.")
+
+    gh_fn_summary = static.get("ghidra_function_analysis") or {}
+    lines.extend(["", "## 11. Ghidra C2 & Configuration Encryption Function Analysis"])
+    if gh_fn_summary.get("available"):
+        lines.append(
+            f"- **Analyzed Functions:** {gh_fn_summary.get('analyzed_function_count', 0)} "
+            f"(Malicious-logic candidates: {gh_fn_summary.get('malicious_logic_candidate_count', 0)})"
+        )
+        c2_fns = gh_fn_summary.get("c2_candidate_functions") or []
+        cry_fns = gh_fn_summary.get("config_encryption_candidate_functions") or []
+        lines.append(
+            "- **C2 Candidate Functions:** "
+            + (", ".join(f"`{f.get('name')}@{f.get('entry')}` [{f.get('status')}]" for f in c2_fns[:10]) or "None identified")
+        )
+        lines.append(
+            "- **Config/Payload Encryption Candidate Functions:** "
+            + (", ".join(f"`{f.get('name')}@{f.get('entry')}` [{f.get('status')}]" for f in cry_fns[:10]) or "None identified")
+        )
+    else:
+        lines.append(f"- Ghidra function analysis unavailable (export_assessment=`{static.get('ghidra_export_assessment')}`).")
+
+    bg_summary = summary.get("behavioral_graph") or {}
+    lines.extend(["", "## 12. Behavioral Graph Summary"])
+    if bg_summary.get("mermaid_flowchart"):
+        lines.append(
+            f"- **Nodes / Edges:** {bg_summary.get('node_count', 0)} nodes, {bg_summary.get('edge_count', 0)} edges (`behavioral_graph.json`)"
+        )
+        lines.extend(["", "```mermaid", bg_summary["mermaid_flowchart"], "```"])
+    else:
+        lines.append("- Behavioral graph summary unavailable.")
 
     lines.append("")
     return "\n".join(lines)
@@ -896,6 +931,7 @@ def run_analysis(
         yara_doc = _read_json_safe(evidence_dir / "static" / "yara.json")
         die_doc = _read_json_safe(evidence_dir / "static" / "die.json")
         ghidra_doc = _read_json_safe(evidence_dir / "ghidra" / "functions.json")
+        ghidra_fn_doc = _read_json_safe(evidence_dir / "ghidra" / "function_analysis.json")
         proc_doc = _read_json_safe(evidence_dir / "dynamic" / "process" / "processes.json")
         proc_events_doc = _read_json_safe(evidence_dir / "dynamic" / "process" / "process_events.json")
         net_doc = _read_json_safe(evidence_dir / "dynamic" / "network" / "connections.json")
@@ -903,6 +939,30 @@ def run_analysis(
         mem_doc = _read_json_safe(evidence_dir / "dynamic" / "memory" / "memory_usage.json")
         fs_doc = _read_json_safe(evidence_dir / "dynamic" / "filesystem" / "changes.json")
         reg_doc = _read_json_safe(evidence_dir / "dynamic" / "registry" / "changes.json")
+        imports_doc = _read_json_safe(evidence_dir / "static" / "imports.json")
+        strings_text = ""
+        strings_txt_path = evidence_dir / "static" / "strings.txt"
+        if strings_txt_path.is_file():
+            strings_text = strings_txt_path.read_text(encoding="utf-8", errors="replace")[:262144]
+
+        family_doc = classify_malware_family(
+            yara_doc=yara_doc or None,
+            pe_doc=pe_doc or None,
+            imports_doc=imports_doc or None,
+            capa_doc=capa_doc or None,
+            floss_doc=floss_doc or None,
+            die_doc=die_doc or None,
+            ghidra_analysis_doc=ghidra_fn_doc or None,
+            strings_text=strings_text,
+            dns_doc=dns_doc or None,
+            fs_doc=fs_doc or None,
+            reg_doc=reg_doc or None,
+        )
+        write_json(evidence_dir / "static" / "family.json", family_doc)
+        if "static/family.json" not in collector_status_map.get("file_metadata", {}).get("artifacts", []):
+            collector_status_map.setdefault("file_metadata", {}).setdefault("artifacts", []).append("static/family.json")
+
+        packing_assessment = pe_doc.get("packing_assessment") or hashes_doc.get("packing_assessment") or {}
 
         if enable_attack_mapping:
             attack_doc = build_attack_mapping(
@@ -1030,6 +1090,16 @@ def run_analysis(
                     ghidra_doc.get("total_function_count", len(ghidra_doc.get("functions", []))) if ghidra_doc else None,
                 ),
                 "ghidra_export_assessment": collector_results["ghidra"].summary.get("export_assessment"),
+                "ghidra_function_analysis": {
+                    "available": bool(ghidra_fn_doc.get("available")),
+                    "analyzed_function_count": ghidra_fn_doc.get("analyzed_function_count", 0),
+                    "malicious_logic_candidate_count": ghidra_fn_doc.get("malicious_logic_candidate_count", 0),
+                    "c2_candidate_functions": ghidra_fn_doc.get("c2_candidate_functions", [])[:10],
+                    "config_encryption_candidate_functions": ghidra_fn_doc.get("config_encryption_candidate_functions", [])[:10],
+                },
+                "file_entropy": hashes_doc.get("entropy"),
+                "packing_assessment": packing_assessment,
+                "family_attribution": family_doc,
                 "ghidra_mcp": collector_results["ghidra"].summary.get("ghidra_mcp"),
             },
             "dynamic": {
@@ -1087,6 +1157,7 @@ def run_analysis(
                     reg_doc.get("change_count"),
                     reg_doc.get("collected"),
                 ),
+                "registry_noise_filtered_count": reg_doc.get("noise_filtered_count", 0),
                 "persistence_indicator_count": _metric_if_collected(
                     collector_results,
                     "registry_monitor",
@@ -1142,6 +1213,29 @@ def run_analysis(
                     for m in (attack_doc.get("mappings") or [])[:15]
                 ],
             },
+        }
+        behavioral_graph_doc = build_behavioral_graph(
+            sample_doc=summary_doc["sample"],
+            family_doc=family_doc,
+            packing_doc=packing_assessment,
+            capa_doc=capa_doc,
+            yara_doc=yara_doc,
+            ghidra_analysis_doc=ghidra_fn_doc,
+            proc_doc=proc_doc,
+            net_doc=net_doc,
+            dns_doc=dns_doc,
+            fs_doc=fs_doc,
+            reg_doc=reg_doc,
+            mem_doc=mem_doc,
+            static_iocs=indicators,
+        )
+        write_json(evidence_dir / "behavioral_graph.json", behavioral_graph_doc)
+        summary_doc["behavioral_graph"] = {
+            "node_count": behavioral_graph_doc["node_count"],
+            "edge_count": behavioral_graph_doc["edge_count"],
+            "node_counts_by_type": behavioral_graph_doc["node_counts_by_type"],
+            "artifact": "behavioral_graph.json",
+            "mermaid_flowchart": behavioral_graph_doc["mermaid_flowchart"],
         }
         write_json(evidence_dir / "summary.json", summary_doc)
         write_json(evidence_dir / "logs" / "tool_status.json", collector_status_map)

@@ -9,7 +9,6 @@ import json
 import os
 
 from ghidra.app.decompiler import DecompInterface
-from ghidra.program.util import DefinedDataIterator
 
 
 def safe_name(text):
@@ -68,9 +67,11 @@ def main():
         })
 
     strings = []
-    data_iter = DefinedDataIterator.definedStrings(currentProgram)
+    data_iter = listing.getDefinedData(True)
     while data_iter.hasNext():
         data = data_iter.next()
+        if not data.hasStringValue():
+            continue
         val = data.getDefaultValueRepresentation()
         strings.append({
             "address": str(data.getAddress()),

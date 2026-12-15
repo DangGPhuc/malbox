@@ -314,6 +314,21 @@ public class GhidraExport extends GhidraScript {
                         }
                     }
 
+                    List<String> calledFunctions = new ArrayList<>();
+                    try {
+                        for (Function callee : func.getCalledFunctions(monitor)) {
+                            if (calledFunctions.size() >= 100) {
+                                break;
+                            }
+                            String calleeName = callee.getName();
+                            if (calleeName != null && !calledFunctions.contains(calleeName)) {
+                                calledFunctions.add(calleeName);
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Ignore call-graph extraction errors to keep export compatible across Ghidra releases
+                    }
+
                     Map<String, Object> funcEntry = new LinkedHashMap<>();
                     funcEntry.put("name", func.getName());
                     funcEntry.put("entry", entry != null ? entry.toString() : "");
@@ -322,6 +337,7 @@ public class GhidraExport extends GhidraScript {
                     funcEntry.put("is_thunk", func.isThunk());
                     funcEntry.put("is_external", func.isExternal());
                     funcEntry.put("xrefs_to", xrefsTo);
+                    funcEntry.put("called_functions", calledFunctions);
                     functionsData.add(funcEntry);
                 } else {
                     functionsTruncated = true;

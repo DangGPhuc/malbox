@@ -20,6 +20,7 @@ from collectors.common import (
     resolve_path,
     resolve_tool_path,
     run_subprocess_safe,
+    write_json,
 )
 
 NON_BINARY_FORMAT_FAMILIES = {
@@ -149,6 +150,399 @@ def _assess_ghidra_consistency(
             "failed_export",
         )
     return None, None
+
+
+_ASM_FUNC_HEADER_RE = re.compile(r"^===\s*Function\s+(.+?)\s+@\s+([^\s=]+)\s*===\s*$")
+_ASM_CALL_RE = re.compile(r"\bCALL\b\s+([^\s;,]+)", re.IGNORECASE)
+_ASM_BITWISE_RE = re.compile(r"^\s*[0-9a-fA-Fx]+\s+(XOR|ROL|ROR|SHL|SHR|SAR)\b(.*)$", re.IGNORECASE)
+_C_STR_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.){3,120})"')
+_C_CALL_NAME_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,64})\s*\(")
+
+_C2_API_TOKENS = (
+    "internetopen", "internetconnect", "httpopenrequest", "httpsendrequest", "httpqueryinfo",
+    "internetreadfile", "winhttpopen", "winhttpconnect", "winhttpopenrequest", "winhttpsendrequest",
+    "urldownloadtofile", "wsastartup", "wsaconnect", "wsasend", "wsarecv",
+    "getaddrinfo", "gethostbyname", "dnsquery", "socket", "connect", "send", "recv",
+)
+_CRYPTO_API_TOKENS = (
+    "cryptacquirecontext", "cryptcreatehash", "crypthashdata", "cryptderivekey", "cryptdecrypt",
+    "cryptencrypt", "cryptimportkey", "cryptgenrandom", "bcryptopenalgorithmprovider",
+    "bcryptdecrypt", "bcryptencrypt", "bcryptcreatehash", "rtlcompressbuffer", "rtldecompressbuffer",
+)
+_CONFIG_RES_TOKENS = ("findresource", "loadresource", "lockresource", "sizeofresource", "getmodulefilename", "gettemppath")
+_PERSIST_EVASION_TOKENS = (
+    "regcreatekey", "regsetvalue", "createservice", "startservice",
+    "virtualallocex", "writeprocessmemory", "createremotethread", "ntcreatethreadex",
+    "isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
+)
+_EXEC_TOKENS = ("createprocess", "winexec", "shellexecute")
+_CRT_SKIP_PREFIXES = ("_crt", "__crt", "__security", "_rtc_", "_guard_", "__tmaincrt", "__scrt", "_lock", "fid_conflict")
+
+
+def _normalize_hex_addr(raw: str | None) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("0x"):
+        txt = txt[2:]
+    stripped = txt.lstrip("0")
+    return stripped or ("0" if txt else "")
+
+
+def parse_disassembly_blocks(disassembly_path: Path, max_lines_per_func: int = 200) -> list[dict[str, Any]]:
+    """Parse GhidraExport disassembly.txt into per-function assembly blocks."""
+    if not disassembly_path.is_file():
+        return []
+    blocks: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+
+    for raw_line in disassembly_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        m = _ASM_FUNC_HEADER_RE.match(raw_line.strip())
+        if m:
+            if current is not None:
+                blocks.append(current)
+            current = {
+                "name": m.group(1).strip(),
+                "entry": m.group(2).strip(),
+                "norm_entry": _normalize_hex_addr(m.group(2)),
+                "lines": [],
+                "call_targets": [],
+                "bitwise_crypto_ops": [],
+                "self_zeroing_ops": 0,
+            }
+            continue
+        if current is None:
+            continue
+        if len(current["lines"]) < max_lines_per_func and raw_line.strip():
+            current["lines"].append(raw_line)
+        call_m = _ASM_CALL_RE.search(raw_line)
+        if call_m:
+            tgt = call_m.group(1).strip()
+            if tgt and tgt not in current["call_targets"]:
+                current["call_targets"].append(tgt)
+        bit_m = _ASM_BITWISE_RE.match(raw_line)
+        if bit_m:
+            mnemonic = bit_m.group(1).upper()
+            operands = bit_m.group(2).strip()
+            parts = [p.strip().lower() for p in operands.split(",", 1)]
+            # Ignore standard compiler zero-initialization (e.g. XOR EAX, EAX)
+            if mnemonic == "XOR" and len(parts) == 2 and parts[0] == parts[1]:
+                current["self_zeroing_ops"] += 1
+            else:
+                current["bitwise_crypto_ops"].append(f"{mnemonic} {operands}".strip())
+
+    if current is not None:
+        blocks.append(current)
+    return blocks
+
+
+def _map_decompiled_files(decompiled_dir: Path, functions: list[dict[str, Any]]) -> dict[str, Path]:
+    """Map decompiled C files by normalized entry address and lowercase function name."""
+    by_key: dict[str, Path] = {}
+    if not decompiled_dir.is_dir():
+        return by_key
+    c_files = sorted(decompiled_dir.glob("*.c"))
+    for c_path in c_files:
+        stem = c_path.stem
+        by_key[f"stem:{stem.lower()}"] = c_path
+        if "_" in stem:
+            tail = stem.rsplit("_", 1)[-1]
+            norm_tail = _normalize_hex_addr(tail)
+            if norm_tail:
+                by_key[f"addr:{norm_tail}"] = c_path
+    for fn in functions:
+        if not isinstance(fn, dict):
+            continue
+        entry = _normalize_hex_addr(fn.get("entry"))
+        name = str(fn.get("name") or "").strip().lower()
+        explicit = str(fn.get("decompiled_file") or "").strip()
+        if explicit and (decompiled_dir / explicit).is_file():
+            if entry:
+                by_key[f"addr:{entry}"] = decompiled_dir / explicit
+            if name:
+                by_key[f"name:{name}"] = decompiled_dir / explicit
+    return by_key
+
+
+def _match_tokens(names: set[str], tokens: tuple[str, ...]) -> list[str]:
+    hits: list[str] = []
+    for raw in sorted(names):
+        low = raw.lower()
+        if any(tok in low for tok in tokens):
+            hits.append(raw)
+    return hits
+
+
+def analyze_exported_functions(
+    ghidra_dir: Path,
+    capa_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cross-analyze Ghidra assembly, decompiled C, called APIs, and CAPA for C2/crypto/malicious evidence."""
+    funcs_path = ghidra_dir / "functions.json"
+    disasm_path = ghidra_dir / "disassembly.txt"
+    decompiled_dir = ghidra_dir / "decompiled"
+
+    if not funcs_path.is_file():
+        return {
+            "schema_version": "1.0",
+            "available": False,
+            "reason": "functions.json not present in ghidra/ directory.",
+            "analyzed_function_count": 0,
+            "c2_candidate_functions": [],
+            "config_encryption_candidate_functions": [],
+            "persistence_or_evasion_candidate_functions": [],
+            "functions": [],
+        }
+
+    try:
+        funcs_doc = json.loads(funcs_path.read_text(encoding="utf-8-sig", errors="replace"))
+    except ValueError as exc:
+        return {
+            "schema_version": "1.0",
+            "available": False,
+            "reason": f"Invalid JSON in functions.json: {exc}",
+            "analyzed_function_count": 0,
+            "c2_candidate_functions": [],
+            "config_encryption_candidate_functions": [],
+            "persistence_or_evasion_candidate_functions": [],
+            "functions": [],
+        }
+
+    func_list = funcs_doc.get("functions", []) if isinstance(funcs_doc, dict) else []
+    asm_blocks = parse_disassembly_blocks(disasm_path)
+    asm_by_addr = {blk["norm_entry"]: blk for blk in asm_blocks if blk.get("norm_entry")}
+    asm_by_name = {blk["name"].lower(): blk for blk in asm_blocks if blk.get("name")}
+    decomp_map = _map_decompiled_files(decompiled_dir, func_list)
+
+    # Index optional CAPA matches by function virtual address when available
+    capa_by_addr: dict[str, list[str]] = {}
+    if isinstance(capa_doc, dict) and isinstance(capa_doc.get("rules"), dict):
+        for rname, rbody in capa_doc["rules"].items():
+            if not isinstance(rbody, dict):
+                continue
+            for m_entry in rbody.get("matches") or []:
+                if isinstance(m_entry, (list, tuple)) and len(m_entry) >= 1 and isinstance(m_entry[0], dict):
+                    val = m_entry[0].get("value")
+                    if isinstance(val, int):
+                        capa_by_addr.setdefault(format(val, "x"), []).append(str(rname))
+
+    analyzed: list[dict[str, Any]] = []
+    c2_candidates: list[dict[str, Any]] = []
+    crypto_candidates: list[dict[str, Any]] = []
+    persist_candidates: list[dict[str, Any]] = []
+
+    for fn in func_list:
+        if not isinstance(fn, dict) or fn.get("is_external") or fn.get("is_thunk"):
+            continue
+        fname = str(fn.get("name") or "")
+        entry = str(fn.get("entry") or "")
+        norm_entry = _normalize_hex_addr(entry)
+        size = int(fn.get("size") or 0)
+
+        asm_blk = asm_by_addr.get(norm_entry) or asm_by_name.get(fname.lower())
+        c_path = decomp_map.get(f"addr:{norm_entry}") or decomp_map.get(f"name:{fname.lower()}")
+        if c_path is None:
+            safe_prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", fname).lower()
+            for k, p in decomp_map.items():
+                if k.startswith(f"stem:{safe_prefix}_"):
+                    c_path = p
+                    break
+
+        c_text = ""
+        if c_path and c_path.is_file():
+            c_text = c_path.read_text(encoding="utf-8-sig", errors="replace")[:16000]
+
+        called_raw = {str(x) for x in (fn.get("called_functions") or []) if x}
+        if asm_blk:
+            for tgt in asm_blk.get("call_targets", []):
+                called_raw.add(str(tgt))
+        if c_text:
+            for m in _C_CALL_NAME_RE.finditer(c_text):
+                cand = m.group(1)
+                if cand not in {"if", "while", "for", "switch", "return", "sizeof"}:
+                    called_raw.add(cand)
+
+        c2_apis = _match_tokens(called_raw, _C2_API_TOKENS)
+        crypto_apis = _match_tokens(called_raw, _CRYPTO_API_TOKENS)
+        cfg_res_apis = _match_tokens(called_raw, _CONFIG_RES_TOKENS)
+        persist_apis = _match_tokens(called_raw, _PERSIST_EVASION_TOKENS)
+        exec_apis = _match_tokens(called_raw, _EXEC_TOKENS)
+
+        c_strings = _C_STR_LITERAL_RE.findall(c_text) if c_text else []
+        interesting_c_strings = [
+            s for s in c_strings
+            if any(
+                tok in s.lower()
+                for tok in ("http", "mozilla", "user-agent", "config", ".tmp", "run", "cmd", "powershell", ".exe", "get ", "post ", "://")
+            )
+        ]
+
+        asm_bit_ops = list(asm_blk.get("bitwise_crypto_ops", [])) if asm_blk else []
+        has_c_xor_loop = bool(c_text and ("^" in c_text) and ("while" in c_text or "for" in c_text or "do {" in c_text))
+        has_rc4_loop_c = bool(
+            c_text
+            and ("^" in c_text)
+            and any(tok in c_text.lower() for tok in ("& 0xff", "% 0x100", "% 256", "256", "0x100"))
+        )
+        capa_hits = capa_by_addr.get(norm_entry, [])
+
+        is_crt_stub = any(fname.lower().startswith(p) for p in _CRT_SKIP_PREFIXES) and not (
+            c2_apis or crypto_apis or persist_apis or exec_apis or interesting_c_strings
+        )
+
+        # Evaluate purpose axes strictly from observed code evidence
+        purpose_tags: list[str] = []
+        evidence: list[str] = []
+
+        # Axis 1: C2 communication
+        if c2_apis and (interesting_c_strings or exec_apis or len(c2_apis) >= 2):
+            c2_status = "confirmed_c2_indicator_pattern"
+            purpose_tags.append("c2_communication")
+            evidence.append(f"Called C2/network APIs in ASM/C: {', '.join(c2_apis[:8])}.")
+            if interesting_c_strings:
+                evidence.append(f"C/string constants linked to HTTP/C2: {', '.join(interesting_c_strings[:4])}.")
+            if exec_apis:
+                evidence.append(f"Process launch APIs co-located for potential command dispatch: {', '.join(exec_apis[:4])}.")
+        elif c2_apis:
+            c2_status = "possible_network_or_c2_helper"
+            purpose_tags.append("c2_communication")
+            evidence.append(f"Invokes network APIs ({', '.join(c2_apis[:6])}) without inline URL/C2 strings in this block.")
+        else:
+            c2_status = "not_observed"
+
+        # Axis 2: Config or payload encryption
+        if crypto_apis and (cfg_res_apis or interesting_c_strings or has_c_xor_loop or asm_bit_ops):
+            crypto_status = "confirmed_crypto_or_config_decryption"
+            purpose_tags.append("config_or_payload_encryption")
+            evidence.append(f"Crypto/hash APIs observed: {', '.join(crypto_apis[:8])}.")
+            if cfg_res_apis:
+                evidence.append(f"Resource/config file APIs co-located: {', '.join(cfg_res_apis[:5])}.")
+            if interesting_c_strings:
+                evidence.append(f"Config-related string references: {', '.join(interesting_c_strings[:4])}.")
+        elif has_rc4_loop_c or (has_c_xor_loop and len(asm_bit_ops) >= 2):
+            crypto_status = "confirmed_inline_cipher_or_xor_loop"
+            purpose_tags.append("config_or_payload_encryption")
+            evidence.append(
+                f"Decompiled C contains bitwise XOR loop corroborated by {len(asm_bit_ops)} non-zeroing ASM bitwise ops ({', '.join(asm_bit_ops[:4])})."
+            )
+        elif crypto_apis or (has_c_xor_loop and len(asm_bit_ops) >= 1) or len(asm_bit_ops) >= 4:
+            crypto_status = "possible_crypto_or_obfuscation"
+            purpose_tags.append("config_or_payload_encryption")
+            if crypto_apis:
+                evidence.append(f"Invokes crypto API(s): {', '.join(crypto_apis[:6])}.")
+            if asm_bit_ops:
+                evidence.append(f"Non-zeroing ASM bitwise instructions ({len(asm_bit_ops)}): {', '.join(asm_bit_ops[:5])}.")
+        else:
+            crypto_status = "not_observed"
+
+        # Axis 3: Persistence / Evasion / Execution
+        if persist_apis or exec_apis:
+            persist_status = "observed_persistence_or_execution_apis"
+            if persist_apis:
+                purpose_tags.append("persistence_or_evasion")
+                evidence.append(f"Persistence/evasion APIs: {', '.join(persist_apis[:6])}.")
+            if exec_apis and "c2_communication" not in purpose_tags:
+                purpose_tags.append("process_execution")
+                evidence.append(f"Execution APIs: {', '.join(exec_apis[:4])}.")
+        else:
+            persist_status = "not_observed"
+
+        if capa_hits:
+            evidence.append(f"CAPA matched capability rule(s) at {entry}: {', '.join(capa_hits[:4])}.")
+
+        # Overall malicious-logic verdict for this function
+        if is_crt_stub:
+            verdict = "benign_or_crt_helper"
+            confidence = "low"
+        elif c2_status.startswith("confirmed") or crypto_status.startswith("confirmed"):
+            verdict = "confirmed_indicator_pattern"
+            confidence = "high" if (asm_blk and c_text) else "medium"
+        elif purpose_tags:
+            verdict = "suspicious_malicious_logic"
+            confidence = "medium" if (len(purpose_tags) >= 2 or (asm_blk and c_text)) else "low"
+        else:
+            verdict = "supporting_utility"
+            confidence = "low"
+
+        # Only include functions with notable analysis or ASM/C coverage (bounded cleanly)
+        is_notable = bool(purpose_tags or capa_hits or asm_blk or c_text)
+        if not is_notable:
+            continue
+
+        entry_record = {
+            "name": fname,
+            "entry": entry,
+            "size": size,
+            "cross_review": {
+                "has_disassembly": asm_blk is not None,
+                "assembly_instruction_count": len(asm_blk["lines"]) if asm_blk else 0,
+                "has_decompiled_c": bool(c_text),
+                "decompiled_file": c_path.name if c_path else None,
+                "called_functions_count": len(called_raw),
+                "non_zeroing_bitwise_asm_ops": len(asm_bit_ops),
+                "c_xor_loop_detected": has_c_xor_loop,
+            },
+            "c2_communication": c2_status,
+            "config_or_payload_encryption": crypto_status,
+            "persistence_or_evasion": persist_status,
+            "purpose_tags": purpose_tags,
+            "malicious_logic_verdict": verdict,
+            "confidence": confidence,
+            "evidence": evidence,
+            "called_apis": sorted(c2_apis + crypto_apis + cfg_res_apis + persist_apis + exec_apis),
+            "referenced_strings": interesting_c_strings[:15],
+            "capa_matches": capa_hits[:10],
+        }
+        analyzed.append(entry_record)
+        if "c2_communication" in purpose_tags:
+            c2_candidates.append(
+                {
+                    "name": fname,
+                    "entry": entry,
+                    "status": c2_status,
+                    "confidence": confidence,
+                    "evidence": evidence[:5],
+                }
+            )
+        if "config_or_payload_encryption" in purpose_tags:
+            crypto_candidates.append(
+                {
+                    "name": fname,
+                    "entry": entry,
+                    "status": crypto_status,
+                    "confidence": confidence,
+                    "evidence": evidence[:5],
+                }
+            )
+        if "persistence_or_evasion" in purpose_tags:
+            persist_candidates.append(
+                {
+                    "name": fname,
+                    "entry": entry,
+                    "status": persist_status,
+                    "confidence": confidence,
+                    "evidence": evidence[:5],
+                }
+            )
+
+    # Rank suspicious/confirmed functions first for downstream consumers
+    verdict_rank = {"confirmed_indicator_pattern": 3, "suspicious_malicious_logic": 2, "supporting_utility": 1, "benign_or_crt_helper": 0}
+    analyzed.sort(key=lambda r: (verdict_rank.get(r["malicious_logic_verdict"], 0), len(r["evidence"]), r["size"]), reverse=True)
+
+    return {
+        "schema_version": "1.0",
+        "available": True,
+        "analyzed_function_count": len(analyzed),
+        "malicious_logic_candidate_count": sum(
+            1 for r in analyzed if r["malicious_logic_verdict"] in ("confirmed_indicator_pattern", "suspicious_malicious_logic")
+        ),
+        "c2_candidate_functions": c2_candidates[:25],
+        "config_encryption_candidate_functions": crypto_candidates[:25],
+        "persistence_or_evasion_candidate_functions": persist_candidates[:25],
+        "functions": analyzed[:150],
+        "limitation": (
+            "Static Ghidra assembly/C attribution highlights functions containing C2, crypto/config, and persistence "
+            "evidence patterns; obfuscated API resolution or indirect calls may require manual reverse engineering."
+        ),
+    }
 
 
 class GhidraAnalyzer:
@@ -430,6 +824,26 @@ class GhidraAnalyzer:
             res.errors.append(contradiction_msg)
             res.summary["export_assessment"] = contradiction_status or "failed_export"
             return res.finish(STATUS_FAILED)
+
+        # Perform evidence-backed assembly + C function cross-review for C2 & config encryption
+        capa_doc: dict[str, Any] | None = None
+        capa_path = evidence_dir / "static" / "capa.json"
+        if capa_path.is_file():
+            try:
+                loaded_capa = json.loads(capa_path.read_text(encoding="utf-8-sig", errors="replace"))
+                if isinstance(loaded_capa, dict):
+                    capa_doc = loaded_capa
+            except ValueError:
+                capa_doc = None
+        fn_analysis = analyze_exported_functions(ghidra_dir=ghidra_dir, capa_doc=capa_doc)
+        write_json(ghidra_dir / "function_analysis.json", fn_analysis)
+        res.artifacts.append("ghidra/function_analysis.json")
+        res.summary["function_analysis_artifact"] = "ghidra/function_analysis.json"
+        res.summary["malicious_logic_candidate_count"] = fn_analysis.get("malicious_logic_candidate_count", 0)
+        res.summary["c2_candidate_functions"] = fn_analysis.get("c2_candidate_functions", [])
+        res.summary["config_encryption_candidate_functions"] = fn_analysis.get(
+            "config_encryption_candidate_functions", []
+        )
 
         if non_ext_count > 0 and (
             not disassembly_txt.is_file()

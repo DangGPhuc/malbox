@@ -62,6 +62,8 @@ EXPECTED_MCP_TOOLS = {
     "get_registry_changes",
     "get_windows_events",
     "get_ghidra_results",
+    "inspect_ghidra_function",
+    "get_behavioral_graph",
     "get_yara_matches",
     "get_analysis_timeline",
     "list_evidence",
@@ -2261,7 +2263,7 @@ def main(argv: list[str] | None = None) -> int:
         has_shell_tool = any("shell" in t.lower() or "exec" in t.lower() for t in discovered)
         mcp_pass = bool(mcp_probe.get("ok")) and not missing_tools and not has_shell_tool and mcp_cfg_ok
         diag = (
-            f"MCP stdio handshake verified ({len(discovered)}/16 tools registered; config={'mcp/config.json' if mcp_cfg_ok else 'missing mcp/config.json'})."
+            f"MCP stdio handshake verified ({len(discovered)}/{len(EXPECTED_MCP_TOOLS)} tools registered; config={'mcp/config.json' if mcp_cfg_ok else 'missing mcp/config.json'})."
             if mcp_probe.get("ok")
             else str(mcp_probe.get("error"))
         )
