@@ -1,3 +1,5 @@
+# LEGACY FALLBACK REFERENCE ONLY:
+# MalBox v2 defaults to `scripts/GhidraExport.java` for Ghidra 10.x-12.x compatibility without PyGhidra/Jython.
 # Ghidra Headless post-analysis export script for MalBox.
 # Written to be compatible with Ghidra's Jython 2.7 engine and PyGhidra.
 # @category MalBox
@@ -7,7 +9,6 @@ import json
 import os
 
 from ghidra.app.decompiler import DecompInterface
-from ghidra.program.util import DefinedDataIterator
 
 
 def safe_name(text):
@@ -66,9 +67,11 @@ def main():
         })
 
     strings = []
-    data_iter = DefinedDataIterator.definedStrings(currentProgram)
+    data_iter = listing.getDefinedData(True)
     while data_iter.hasNext():
         data = data_iter.next()
+        if not data.hasStringValue():
+            continue
         val = data.getDefaultValueRepresentation()
         strings.append({
             "address": str(data.getAddress()),

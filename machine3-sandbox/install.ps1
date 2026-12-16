@@ -232,6 +232,12 @@ if ((Test-Path $McpExample) -and (-not (Test-Path $McpTarget))) {
     Write-Utf8NoBom -Path $McpTarget -Content $updatedMcp
     Write-Host "[OK] Generated local MCP config (UTF-8 without BOM): mcp\config.json"
 }
+$GhidraBridgeCheck = Join-Path $SandboxDir "tools\GhidraMCP\bridge_mcp_ghidra.py"
+if (-not (Test-Path $GhidraBridgeCheck)) {
+    Write-Host "[WARN] tools\GhidraMCP\bridge_mcp_ghidra.py not found (clone with -CloneGitTools or use 'malbox' offline MCP for assembly/C/function analysis)." -ForegroundColor Yellow
+} else {
+    Write-Host "[INFO] Note: 'ghidra' (GhidraMCP) requires Ghidra GUI + extension ZIP installed and HTTP server running on http://127.0.0.1:8080/; 'malbox' MCP works offline."
+}
 
 # 5. Auto-discover common tool paths only when configured path is missing on disk
 $ConfigPath = Join-Path $SandboxDir "config.json"
@@ -288,6 +294,9 @@ Update-ToolIfMissing "tshark" @(
     "C:\Program Files\Wireshark\tshark.exe",
     "C:\Program Files (x86)\Wireshark\tshark.exe"
 )
+Update-ToolIfMissing "die" @(
+    (Join-Path $SandboxDir "tools\die\diec.exe")
+)
 
 if ($cfgChanged) {
     $cfgJson = $cfg | ConvertTo-Json -Depth 5
@@ -305,7 +314,8 @@ $checks = @(
     @{ Name = "capa"; Path = $cfg.tools.capa; Note = "Download release zip -> tools\capa\capa.exe" },
     @{ Name = "capa-rules"; Path = $cfg.tools.capa_rules; Note = "git clone https://github.com/mandiant/capa-rules tools\capa-rules" },
     @{ Name = "YARA CLI (optional)"; Path = $cfg.tools.yara; Note = "yara-python is installed in .venv; optional CLI -> tools\yara\yara64.exe" },
-    @{ Name = "Ghidra Headless"; Path = $cfg.tools.ghidra_headless; Note = "Extract official release -> tools\ghidra\ + JDK 17/21" },
+    @{ Name = "Detect It Easy (Opt)"; Path = $cfg.tools.die; Note = "Optional compiler/packer scanner -> tools\die\diec.exe" },
+    @{ Name = "Ghidra Headless"; Path = $cfg.tools.ghidra_headless; Note = "Extract official release -> tools\ghidra\ + compatible JDK (uses scripts\GhidraExport.java)" },
     @{ Name = "Sysmon64"; Path = $cfg.tools.sysmon; Note = "Run Admin PS: Sysmon64.exe -accepteula -i configs\sysmon.xml" },
     @{ Name = "Procmon64"; Path = $cfg.tools.procmon; Note = "Extract Sysinternals Suite -> tools\sysinternals\Procmon64.exe" },
     @{ Name = "ProcDump64"; Path = $cfg.tools.procdump; Note = "Extract Sysinternals Suite -> tools\sysinternals\procdump64.exe" },

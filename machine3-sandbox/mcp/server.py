@@ -20,7 +20,10 @@ _original_sys_path = list(sys.path)
 sys.path[:] = [
     p for p in sys.path if Path(p or ".").resolve() not in (MCP_DIR, SANDBOX_DIR)
 ]
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServerBase  # type: ignore[import-not-found]  # noqa: E402
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServerBase  # noqa: E402
 
 sys.path[:] = _original_sys_path
 
@@ -32,7 +35,7 @@ _tools_spec.loader.exec_module(_tools_mod)
 EvidenceStore = _tools_mod.EvidenceStore
 
 store = EvidenceStore(sandbox_dir=SANDBOX_DIR)
-mcp = FastMCP("malbox-mcp")
+mcp = _MCPServerBase("malbox-mcp")
 
 
 @mcp.tool()
@@ -106,13 +109,29 @@ def get_ghidra_results(
     job_id: str,
     function_name: str | None = None,
     include_decompiled: bool = False,
+    include_disassembly: bool = False,
+    include_analysis: bool = True,
 ) -> dict[str, Any]:
-    """Get Ghidra headless functions, imports, exports, and optional decompiled C snippets."""
+    """Get Ghidra functions, imports, exports, assembly blocks, decompiled C, and C2/crypto function verdicts."""
     return store.get_ghidra_results(
         job_id=job_id,
         function_name=function_name,
         include_decompiled=include_decompiled,
+        include_disassembly=include_disassembly,
+        include_analysis=include_analysis,
     )
+
+
+@mcp.tool()
+def inspect_ghidra_function(job_id: str, function_query: str) -> dict[str, Any]:
+    """Cross-review one Ghidra function or address across assembly, decompiled C, and C2/config-encryption conclusions."""
+    return store.inspect_ghidra_function(job_id=job_id, function_query=function_query)
+
+
+@mcp.tool()
+def get_behavioral_graph(job_id: str) -> dict[str, Any]:
+    """Get structured behavioral graph nodes, edges, and Mermaid summary for a job."""
+    return store.get_behavioral_graph(job_id=job_id)
 
 
 @mcp.tool()
