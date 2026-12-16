@@ -93,6 +93,7 @@ def run_bounded(cmd: list[str], timeout: float = 12.0, cwd: Path | None = None) 
         proc = subprocess.run(
             cmd,
             cwd=str(cwd) if cwd else None,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1585,7 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Stage C: Honest Ghidra Headless launcher & functional verification reporting
     if ghidra_installed and compat_ok and ghidra_bin:
-        g_probe = run_bounded([str(ghidra_bin), "-help"], timeout=20.0)
+        g_probe = run_bounded([str(ghidra_bin), "-help"], timeout=60.0)
         rc = g_probe["returncode"]
         probe_out = f"{g_probe['stdout']}\n{g_probe['stderr']}"
         lower_out = probe_out.lower()
@@ -1629,7 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"Ghidra analyzeHeadless probe failed or did not emit HeadlessAnalyzer CLI options "
                         f"(exit_code={rc}; detail={err_hint})."
                     ),
-                    recommended_action="Inspect JDK/Ghidra path and run analyzeHeadless.bat manually on Windows 11.",
+                    recommended_action="Inspect JDK/Ghidra path and run analyzeHeadless.bat manually on Windows 10/11.",
                 )
             )
         elif rc == 0:
@@ -2310,7 +2311,7 @@ def main(argv: list[str] | None = None) -> int:
 
     gmcp_unavail_msg = (
         "Optional interactive Ghidra GUI MCP bridge unavailable; automated ghidra/ headless exports "
-        "and MalBox's own 16-tool stdio MCP server remain completely unaffected."
+        "and MalBox's own 18-tool stdio MCP server remain completely unaffected."
     )
 
     if not gmcp_dir_exists:
