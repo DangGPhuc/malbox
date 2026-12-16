@@ -727,6 +727,60 @@ def build_vt_sha256_report(job_dir: Path) -> dict[str, Any]:
         for cp in sorted(decompiled_dir.glob("*.c"))[:10]:
             decompiled_previews.append({"file": cp.name, "snippet": cp.read_text(encoding="utf-8-sig", errors="replace")[:2500]})
 
+    # Parse disassembly.txt blocks and pair Assembly + Decompiled C for top/analyzed functions
+    disasm_path = job_dir / "ghidra" / "disassembly.txt"
+    asm_by_addr: dict[str, dict[str, str]] = {}
+    if disasm_path.is_file():
+        hdr_re = re.compile(r"^===\s*Function\s+(.+?)\s+@\s+([^\s=]+)\s*===\s*$")
+        cur_addr = ""
+        cur_name = ""
+        cur_lines: list[str] = []
+        for raw_line in disasm_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = hdr_re.match(raw_line.strip())
+            if m:
+                if cur_addr:
+                    asm_by_addr[cur_addr] = {"name": cur_name, "asm": "\n".join(cur_lines[:120])}
+                cur_name = m.group(1).strip()
+                cur_addr = m.group(2).strip().lower().lstrip("0") or "0"
+                cur_lines = []
+            elif cur_addr and raw_line.strip() and len(cur_lines) < 120:
+                cur_lines.append(raw_line)
+        if cur_addr:
+            asm_by_addr[cur_addr] = {"name": cur_name, "asm": "\n".join(cur_lines[:120])}
+
+    decomp_by_addr: dict[str, tuple[str, str]] = {}
+    if decompiled_dir.is_dir():
+        for cp in sorted(decompiled_dir.glob("*.c")):
+            if "_" in cp.stem:
+                addr_key = cp.stem.rsplit("_", 1)[-1].strip().lower().lstrip("0") or "0"
+                decomp_by_addr[addr_key] = (cp.name, cp.read_text(encoding="utf-8-sig", errors="replace")[:6000])
+
+    code_pairs: list[dict[str, Any]] = []
+    seen_addrs: set[str] = set()
+    analyzed_fns = ghidra_fn_analysis.get("functions") if isinstance(ghidra_fn_analysis, dict) else []
+    for f_rec in (analyzed_fns or [])[:20]:
+        if not isinstance(f_rec, dict):
+            continue
+        addr_norm = str(f_rec.get("entry") or "").strip().lower().lstrip("0") or "0"
+        if addr_norm in seen_addrs:
+            continue
+        seen_addrs.add(addr_norm)
+        asm_entry = asm_by_addr.get(addr_norm, {})
+        c_entry = decomp_by_addr.get(addr_norm)
+        if not asm_entry and not c_entry:
+            continue
+        code_pairs.append({
+            "name": f_rec.get("name") or asm_entry.get("name") or addr_norm,
+            "entry": f_rec.get("entry") or addr_norm,
+            "verdict": f_rec.get("malicious_logic_verdict") or "unverified",
+            "c2": f_rec.get("c2_communication") or "not_observed",
+            "crypto": f_rec.get("config_or_payload_encryption") or "not_observed",
+            "evidence": f_rec.get("evidence") or [],
+            "asm": asm_entry.get("asm") or "",
+            "c_file": c_entry[0] if c_entry else None,
+            "c_code": c_entry[1] if c_entry else "",
+        })
+
     # Summarize local behavioral & static signals without inventing external 70-AV scores
     yara_hits = [m for m in (yara_doc.get("matches") or []) if m.get("rule") and m["rule"] != "MalBox_PE_Executable_Header"]
     capa_rules = capa_doc.get("rules") or {}
@@ -848,6 +902,7 @@ def build_vt_sha256_report(job_dir: Path) -> dict[str, Any]:
                 "log_error": ghidra_log_error,
                 "function_analysis": ghidra_fn_analysis if isinstance(ghidra_fn_analysis, dict) and ghidra_fn_analysis.get("available") else {"available": False, "reason": ghidra_log_error or "unverified"},
                 "decompiled_previews": decompiled_previews,
+                "code_pairs": code_pairs,
             },
             "strings_summary": {
                 "source": (summary.get("static") or {}).get("strings_source") or "unverified",

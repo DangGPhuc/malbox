@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Simple unauthenticated localhost VirusTotal-style web UI for MalBox evidence.
+"""Antigravity-inspired VirusTotal local workspace UI for MalBox SHA-256 reports.
 
-Reads extracted job folders (default: /home/kali/malbox-evidence) read-only using
-only Python 3 standard library modules. Renders VirusTotal-ordered SHA-256 views:
-  - /gui/file/<sha256>/detection
-  - /gui/file/<sha256>/details
-  - /gui/file/<sha256>/relations   (with interactive node graph + exact VT tables)
-  - /gui/file/<sha256>/behavior
-  - /gui/file/<sha256>/community
-  - /api/file/<sha256>             (JSON report)
-  - /api/file/<sha256>/report.md   (Markdown report)
+Pure Python 3 stdlib server reading extracted evidence folders read-only
+(default: /home/kali/malbox-evidence). Preserves exact VirusTotal file tab and
+section ordering while using an understated, crisp desktop studio workspace UI.
 """
 
 from __future__ import annotations
@@ -60,302 +54,551 @@ def _fmt_bytes(num: Any) -> str:
     val = float(num)
     for unit in ("B", "KB", "MB", "GB"):
         if val < 1024.0 or unit == "GB":
-            return f"{int(val)} B ({num} bytes)" if unit == "B" else f"{val:.2f} {unit} ({int(num)} bytes)"
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit} ({int(num):,} B)"
         val /= 1024.0
     return f"{num} B"
 
 
+def _status_dot(status: str) -> str:
+    s = str(status).lower()
+    if s in ("completed", "yara_family_rule", "corroborated_static_and_dynamic", "not_likely_packed"):
+        cls = "dot-ok"
+    elif s in ("failed", "likely_packed", "confirmed_indicator_pattern", "confirmed_c2_indicator_pattern", "confirmed_crypto_or_config_decryption"):
+        cls = "dot-bad"
+    elif s in ("partial", "pending", "possibly_packed_or_encrypted_sections", "suspicious_malicious_logic"):
+        cls = "dot-warn"
+    else:
+        cls = "dot-muted"
+    return f'<span class="dot {cls}"></span>'
+
+
 _CSS = """
 :root {
-  --bg: #f4f6fb;
-  --card: #ffffff;
-  --border: #dfe4ef;
-  --text: #1c2434;
-  --muted: #64748b;
-  --vt-blue: #165df5;
-  --vt-navy: #0e172a;
-  --vt-nav2: #162038;
-  --danger: #dc2626;
+  --bg: #0b0e14;
+  --rail: #0f131b;
+  --surface: #131822;
+  --surface-2: #191f2c;
+  --surface-hover: #1e2536;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text: #e6ebf5;
+  --text-2: #9ba5b8;
+  --text-3: #636e82;
+  --accent: #7aa2f7;
+  --accent-dim: rgba(122, 162, 247, 0.12);
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --canvas-dot: rgba(255, 255, 255, 0.07);
+  --code-bg: #090c11;
+}
+[data-theme="light"] {
+  --bg: #f6f7f9;
+  --rail: #fbfbfc;
+  --surface: #ffffff;
+  --surface-2: #f2f4f8;
+  --surface-hover: #eaeef5;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text: #111827;
+  --text-2: #4b5563;
+  --text-3: #9ca3af;
+  --accent: #1d4ed8;
+  --accent-dim: rgba(29, 78, 216, 0.08);
+  --ok: #10b981;
   --warn: #d97706;
-  --ok: #15803d;
-  --pill-bg: #eef2ff;
-  --pill-fg: #1e40af;
+  --bad: #dc2626;
+  --canvas-dot: rgba(15, 23, 42, 0.09);
+  --code-bg: #f8fafc;
 }
 * { box-sizing: border-box; }
+html, body { height: 100%; }
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
-a { color: var(--vt-blue); text-decoration: none; }
+a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code, pre {
-  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
-  font-size: 12.5px;
+code, pre, .mono {
+  font-family: "JetBrains Mono", "SF Mono", "Fira Code", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
+code { font-size: 12px; color: var(--text); }
+.muted { color: var(--text-3); }
+
+/* Shell */
 .topbar {
-  background: var(--vt-navy);
-  color: #fff;
-  padding: 12px 24px;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: 48px;
+  background: var(--rail);
+  border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 20px;
-  flex-wrap: wrap;
-  border-bottom: 1px solid #1e293b;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 18px;
+  backdrop-filter: blur(8px);
 }
+.brand-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-weight: 700;
-  font-size: 17px;
-  color: #fff;
-  letter-spacing: 0.3px;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text);
+  letter-spacing: -0.01em;
 }
-.brand-badge {
-  background: var(--vt-blue);
-  color: #fff;
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 700;
+.crumb-sep { color: var(--text-3); }
+.crumb {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
 }
-.search-form {
+.cmd-search {
   flex: 1;
-  min-width: 260px;
-  max-width: 680px;
+  max-width: 460px;
   display: flex;
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 10px;
+  height: 30px;
   gap: 8px;
 }
-.search-form input {
+.cmd-search:focus-within { border-color: var(--accent); }
+.cmd-search input {
   flex: 1;
-  padding: 8px 12px;
-  border-radius: 6px;
-  border: 1px solid #334155;
-  background: #1e293b;
-  color: #f8fafc;
-  font-size: 13px;
-}
-.search-form button {
-  padding: 8px 14px;
-  border-radius: 6px;
+  background: transparent;
   border: 0;
-  background: var(--vt-blue);
-  color: #fff;
-  font-weight: 600;
+  outline: 0;
+  color: var(--text);
+  font-size: 12.5px;
+}
+.kbd {
+  font-size: 11px;
+  color: var(--text-3);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
-.top-meta { font-size: 12px; color: #94a3b8; }
-.container {
-  max-width: 1280px;
-  margin: 20px auto;
-  padding: 0 20px 40px;
-}
-.card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 18px 20px;
-  margin-bottom: 16px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-.summary-card {
+.btn:hover { background: var(--surface-hover); color: var(--text); text-decoration: none; border-color: var(--border-strong); }
+.btn.active { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+
+.app-layout {
   display: grid;
-  grid-template-columns: 160px 1fr;
-  gap: 22px;
-  align-items: center;
+  grid-template-columns: 256px 1fr;
+  min-height: calc(100vh - 48px);
 }
-@media (max-width: 780px) {
-  .summary-card { grid-template-columns: 1fr; }
-}
-.score-ring {
-  width: 132px;
-  height: 132px;
-  border-radius: 50%;
-  margin: 0 auto;
+.sidebar {
+  background: var(--rail);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  border: 8px solid var(--vt-blue);
-  background: #f8faff;
-  text-align: center;
+  gap: 18px;
 }
-.score-ring.danger { border-color: var(--danger); background: #fef2f2; }
-.score-ring.warn { border-color: var(--warn); background: #fffbeb; }
-.score-num { font-size: 26px; font-weight: 800; line-height: 1.1; }
-.score-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
-.hash-line {
-  font-family: monospace;
-  font-size: 14px;
+.rail-heading {
+  font-size: 11px;
   font-weight: 600;
-  word-break: break-all;
-  color: var(--vt-navy);
-}
-.kv-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 10px 18px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-.kv-item .k { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.4px; }
-.kv-item .v { font-size: 13px; font-weight: 600; margin-top: 2px; word-break: break-word; }
-.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.pill {
-  display: inline-block;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  background: var(--pill-bg);
-  color: var(--pill-fg);
-}
-.pill.red { background: #fee2e2; color: #b91c1c; }
-.pill.amber { background: #fef3c7; color: #b45309; }
-.pill.green { background: #dcfce7; color: #166534; }
-.pill.gray { background: #f1f5f9; color: #475569; }
-.tabs {
-  display: flex;
-  gap: 4px;
-  border-bottom: 2px solid var(--border);
-  margin-bottom: 18px;
-  overflow-x: auto;
-  background: var(--card);
-  border-radius: 8px 8px 0 0;
-  padding: 0 12px;
-}
-.tab {
-  padding: 12px 18px;
-  font-weight: 600;
-  font-size: 13px;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--muted);
-  border-bottom: 3px solid transparent;
-  margin-bottom: -2px;
-  white-space: nowrap;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  padding: 0 8px 6px;
 }
-.tab.active {
-  color: var(--vt-blue);
-  border-bottom-color: var(--vt-blue);
-}
-.section-title {
-  margin: 0 0 12px;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--vt-navy);
+.job-item {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #eef2f7; vertical-align: top; }
-th { font-size: 11.5px; text-transform: uppercase; color: var(--muted); background: #f8fafc; font-weight: 700; }
-tr:hover td { background: #fafcff; }
-.muted { color: var(--muted); font-style: italic; }
-.bar-wrap { width: 110px; height: 8px; background: #e2e8f0; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
-.bar-fill { height: 100%; background: var(--vt-blue); }
-.bar-fill.high { background: var(--danger); }
-.bar-fill.med { background: var(--warn); }
-.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
-.graph-shell {
-  display: grid;
-  grid-template-columns: 1fr 310px;
-  gap: 14px;
-}
-@media (max-width: 960px) { .graph-shell { grid-template-columns: 1fr; } }
-.graph-canvas-wrap {
-  border: 1px solid var(--border);
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
   border-radius: 6px;
-  background: #0f172a;
-  position: relative;
-  min-height: 460px;
-  overflow: hidden;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  margin-bottom: 2px;
 }
-.graph-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 10px;
-  align-items: center;
-}
-.graph-btn {
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  background: #fff;
-  border-radius: 5px;
-  font-size: 12px;
-  cursor: pointer;
+.job-item:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+.job-item.active {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   color: var(--text);
 }
-.graph-btn.active { background: var(--vt-blue); color: #fff; border-color: var(--vt-blue); }
-.inspector {
+.job-row-1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 500; font-size: 12.5px; }
+.job-row-2 { font-size: 11px; color: var(--text-3); display: flex; justify-content: space-between; }
+
+.outline-link {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.outline-link:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+
+.workspace {
+  padding: 20px 28px 48px;
+  min-width: 0;
+}
+.workspace-inner { max-width: 1160px; margin: 0 auto; }
+@media (max-width: 960px) {
+  .app-layout { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+  .workspace { padding: 16px; }
+}
+
+/* Status dots & clean tags */
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.dot-ok { background: var(--ok); }
+.dot-warn { background: var(--warn); }
+.dot-bad { background: var(--bad); }
+.dot-muted { background: var(--text-3); }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+/* VT Summary Header */
+.vt-header {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px 20px;
+  display: grid;
+  grid-template-columns: 124px 1fr;
+  gap: 22px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+@media (max-width: 680px) { .vt-header { grid-template-columns: 1fr; } }
+.donut-box { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.donut-svg { width: 92px; height: 92px; }
+.donut-sub { font-size: 11px; color: var(--text-3); text-align: center; }
+
+.file-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.file-title { font-size: 16.5px; font-weight: 600; letter-spacing: -0.01em; }
+.sha-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  flex-wrap: wrap;
+}
+.sha-code {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+.copy-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-3);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.copy-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+.meta-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 18px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.meta-k { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.meta-v { font-size: 12.5px; font-weight: 500; margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+.tag-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+/* VT Tabs */
+.vt-tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 18px;
+  overflow-x: auto;
+}
+.vt-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.vt-tab:hover { color: var(--text); text-decoration: none; }
+.vt-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.tab-cnt { font-size: 11px; font-family: monospace; color: var(--text-3); background: var(--surface-2); padding: 0 5px; border-radius: 4px; }
+
+/* Panels & Tables */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 14px;
+  overflow: hidden;
+}
+.panel-head {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--rail);
+}
+.panel-title { font-size: 12.5px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+.panel-note { font-size: 11.5px; color: var(--text-3); }
+.panel-body { padding: 14px 16px; }
+.panel-body.flush { padding: 0; }
+
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 8px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); background: var(--rail); }
+tbody tr:hover td { background: var(--surface-2); }
+
+.kv-table th { width: 190px; background: transparent; color: var(--text-3); text-transform: none; font-weight: 500; font-size: 12px; }
+.kv-table td { font-size: 12.5px; word-break: break-word; }
+
+.bar-track { display: inline-block; width: 76px; height: 4px; background: var(--surface-2); border-radius: 2px; vertical-align: middle; margin-right: 8px; overflow: hidden; }
+.bar-val { height: 100%; background: var(--accent); }
+.bar-val.high { background: var(--bad); }
+.bar-val.med { background: var(--warn); }
+
+.quiet-banner {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--text-3);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.quiet-banner.warn { border-left-color: var(--warn); }
+
+.code-viewer {
+  background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px;
-  background: #f8fafc;
-  font-size: 12.5px;
-  max-height: 460px;
-  overflow-y: auto;
-}
-pre.code-box {
-  background: #0f172a;
-  color: #e2e8f0;
-  padding: 12px;
-  border-radius: 6px;
-  overflow-x: auto;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow: auto;
   max-height: 360px;
-  white-space: pre-wrap;
+  white-space: pre;
+  margin: 0;
 }
-details summary { cursor: pointer; font-weight: 600; color: var(--vt-blue); padding: 4px 0; }
-.notice {
-  background: #eff6ff;
-  border-left: 4px solid var(--vt-blue);
-  padding: 10px 14px;
-  border-radius: 4px;
-  margin-bottom: 14px;
-  font-size: 13px;
+
+/* Split IDE pane for Ghidra ASM + Decompiled C */
+.split-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+@media (max-width: 900px) { .split-grid { grid-template-columns: 1fr; } }
+.split-pane-lbl { font-size: 11px; font-weight: 600; color: var(--text-3); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.04em; }
+
+/* Relations Graph Canvas */
+.graph-wrap { display: grid; grid-template-columns: 1fr 296px; min-height: 470px; }
+@media (max-width: 920px) { .graph-wrap { grid-template-columns: 1fr; } }
+.graph-canvas {
+  position: relative;
+  background-color: var(--code-bg);
+  background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  overflow: hidden;
+  min-height: 470px;
 }
-.notice.warn { background: #fffbeb; border-left-color: var(--warn); }
+.graph-toolbar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.graph-inspector {
+  border-left: 1px solid var(--border);
+  background: var(--rail);
+  padding: 14px;
+  overflow-y: auto;
+  max-height: 470px;
+  font-size: 12px;
+}
+
+.filter-input {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  outline: 0;
+}
+.filter-input:focus { border-color: var(--accent); }
+
+details summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--text); padding: 4px 0; }
+details summary:hover { color: var(--accent); }
+"""
+
+_COMMON_JS = """
+(function() {
+  const root = document.documentElement;
+  const saved = localStorage.getItem('malbox-theme') || 'dark';
+  if (saved === 'light') root.setAttribute('data-theme', 'light');
+  window.toggleTheme = function() {
+    const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    if (next === 'light') root.setAttribute('data-theme', 'light');
+    else root.removeAttribute('data-theme');
+    localStorage.setItem('malbox-theme', next);
+  };
+  window.copyText = function(text, btn) {
+    if (navigator.clipboard) navigator.clipboard.writeText(text);
+    const old = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  window.filterTable = function(inputId, containerId) {
+    const q = (document.getElementById(inputId).value || '').toLowerCase();
+    document.querySelectorAll('#' + containerId + ' tbody tr').forEach(tr => {
+      tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  };
+  document.addEventListener('keydown', e => {
+    if (e.key === '/' && document.activeElement.tagName !== 'INPUT') {
+      e.preventDefault();
+      const s = document.getElementById('global-search');
+      if (s) s.focus();
+    }
+  });
+})();
 """
 
 
-def _page_shell(
+def _app_shell(
     *,
     title: str,
+    breadcrumb: str,
     evidence_dir: Path,
-    search_query: str = "",
-    body_html: str,
+    jobs: list[dict[str, Any]],
+    active_job_id: str | None,
+    active_tab: str,
+    outline_items: list[tuple[str, str]],
+    search_query: str,
+    top_actions_html: str,
+    main_html: str,
 ) -> str:
+    rail_jobs = []
+    for j in jobs:
+        sha = j["sha256"] or j["job_id"]
+        is_act = j["job_id"] == active_job_id
+        tab_target = active_tab if active_tab in VALID_TABS else "relations"
+        href = f"/gui/file/{quote(sha)}/{tab_target}?job_id={quote(j['job_id'])}"
+        rail_jobs.append(
+            f"""<a class="job-item {'active' if is_act else ''}" href="{href}">
+              <span class="job-row-1"><span>{_status_dot(j['final_status'])} {html.escape(j['filename'])}</span></span>
+              <span class="job-row-2"><span class="mono">{html.escape(j['job_id'][:15])}</span><span>{html.escape(sha[:8])}</span></span>
+            </a>"""
+        )
+
+    outline_html = "".join(
+        f'<a class="outline-link" href="#{html.escape(anchor)}">{html.escape(lbl)}</a>'
+        for anchor, lbl in outline_items
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(title)} — MalBox Local Threat Report</title>
+  <title>{html.escape(title)} · MalBox</title>
   <style>{_CSS}</style>
 </head>
 <body>
   <header class="topbar">
-    <a href="/" class="brand">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2.2"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon><polyline points="7 12 12 15 17 12"></polyline></svg>
-      MALBOX <span class="brand-badge">VT-STYLE LOCAL</span>
-    </a>
-    <form class="search-form" action="/" method="get">
-      <input type="text" name="q" value="{html.escape(search_query, quote=True)}" placeholder="Search by SHA-256, job ID, filename, or family..." />
-      <button type="submit">Lookup</button>
+    <div class="brand-group">
+      <a href="/" class="brand">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        MalBox
+      </a>
+      <span class="crumb-sep">/</span>
+      <span class="crumb mono">{html.escape(breadcrumb)}</span>
+    </div>
+    <form class="cmd-search" action="/" method="get">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--text-3);"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+      <input id="global-search" type="text" name="q" value="{html.escape(search_query, quote=True)}" placeholder="Lookup SHA-256, job ID, filename..." />
+      <span class="kbd">/</span>
     </form>
-    <div class="top-meta">Source: <code>{html.escape(str(evidence_dir))}</code> (Offline Read-Only)</div>
+    <div class="top-actions">
+      {top_actions_html}
+      <button type="button" class="btn" onclick="toggleTheme()">Theme</button>
+    </div>
   </header>
-  <main class="container">
-    {body_html}
-  </main>
+
+  <div class="app-layout">
+    <aside class="sidebar">
+      <div>
+        <div class="rail-heading">Artifacts ({len(jobs)})</div>
+        {''.join(rail_jobs) or '<div class="muted" style="padding:8px;">No evidence folders</div>'}
+      </div>
+      {f'<div><div class="rail-heading">Sections</div>{outline_html}</div>' if outline_items else ''}
+      <div style="margin-top:auto;padding:8px;font-size:11px;color:var(--text-3);border-top:1px solid var(--border);">
+        Source:<br><code style="font-size:11px;color:var(--text-2);">{html.escape(str(evidence_dir))}</code>
+      </div>
+    </aside>
+    <main class="workspace">
+      <div class="workspace-inner">{main_html}</div>
+    </main>
+  </div>
+  <script>{_COMMON_JS}</script>
 </body>
 </html>"""
 
@@ -370,173 +613,175 @@ def _render_index(jobs: list[dict[str, Any]], query: str, evidence_dir: Path) ->
     for j in filtered:
         sha = j["sha256"] or j["job_id"]
         qp = f"?job_id={quote(j['job_id'])}"
-        st = str(j["final_status"])
-        pill_cls = "green" if st == "completed" else ("amber" if st == "partial" else "red")
         rows.append(
             f"""<tr>
-              <td><code>{html.escape(j['job_id'])}</code></td>
-              <td><strong>{html.escape(j['filename'])}</strong></td>
-              <td><code><a href="/gui/file/{quote(sha)}/relations{qp}">{html.escape(sha)}</a></code></td>
+              <td><a href="/gui/file/{quote(sha)}/relations{qp}"><strong>{html.escape(j['filename'])}</strong></a></td>
+              <td class="mono">{html.escape(j['job_id'])}</td>
+              <td><a class="mono" href="/gui/file/{quote(sha)}/relations{qp}">{html.escape(sha)}</a></td>
               <td>{_esc(j['file_type'])}</td>
-              <td><span class="pill {pill_cls}">{html.escape(st)}</span></td>
+              <td><span style="display:inline-flex;align-items:center;gap:6px;">{_status_dot(j['final_status'])} {html.escape(str(j['final_status']))}</span></td>
               <td style="white-space:nowrap;">
-                <a class="pill" href="/gui/file/{quote(sha)}/detection{qp}">Detection</a>
-                <a class="pill" href="/gui/file/{quote(sha)}/details{qp}">Details</a>
-                <a class="pill" href="/gui/file/{quote(sha)}/relations{qp}">Relations</a>
-                <a class="pill" href="/gui/file/{quote(sha)}/behavior{qp}">Behavior</a>
-                <a class="pill" href="/gui/file/{quote(sha)}/community{qp}">Community</a>
+                <a class="chip" href="/gui/file/{quote(sha)}/detection{qp}">Detection</a>
+                <a class="chip" href="/gui/file/{quote(sha)}/details{qp}">Details</a>
+                <a class="chip" href="/gui/file/{quote(sha)}/relations{qp}">Relations</a>
+                <a class="chip" href="/gui/file/{quote(sha)}/behavior{qp}">Behavior</a>
               </td>
             </tr>"""
         )
 
-    table_body = "".join(rows) or '<tr><td colspan="6" class="muted">No matching evidence folders found.</td></tr>'
-    body = f"""
-    <div class="card">
-      <div class="section-title">
-        <span>Evidence Repository Index ({len(filtered)} job{'' if len(filtered)==1 else 's'})</span>
-        <span class="muted">Offline SHA-256 Investigation Portal</span>
+    main_html = f"""
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Evidence Index ({len(filtered)})</span>
+        <span class="panel-note">Offline Read-Only · VirusTotal-Aligned Schema</span>
       </div>
-      <div class="notice">
-        Select any SHA-256 below to open the VirusTotal-ordered report tabs (<code>Detection</code>, <code>Details</code>, <code>Relations</code>, <code>Behavior</code>, <code>Community</code>).
-        External AV cloud lookups are marked <strong>unverified</strong> because MalBox operates in an isolated offline lab.
-      </div>
-      <div style="overflow-x:auto;">
+      <div class="panel-body flush" style="overflow-x:auto;">
         <table>
-          <thead>
-            <tr><th>Job ID</th><th>Sample Name</th><th>SHA-256</th><th>File Type</th><th>Sandbox Status</th><th>VT Tabs</th></tr>
-          </thead>
-          <tbody>{table_body}</tbody>
+          <thead><tr><th>Sample</th><th>Job ID</th><th>SHA-256</th><th>Type</th><th>Status</th><th>Inspect</th></tr></thead>
+          <tbody>{''.join(rows) or '<tr><td colspan="6" class="muted">No matching jobs.</td></tr>'}</tbody>
         </table>
       </div>
     </div>"""
-    return _page_shell(title="Evidence Index", evidence_dir=evidence_dir, search_query=query, body_html=body)
+    return _app_shell(
+        title="Evidence Index",
+        breadcrumb="evidence",
+        evidence_dir=evidence_dir,
+        jobs=jobs,
+        active_job_id=None,
+        active_tab="relations",
+        outline_items=[],
+        search_query=query,
+        top_actions_html="",
+        main_html=main_html,
+    )
 
 
-def _render_file_header_and_tabs(vt: dict[str, Any], active_tab: str, sibling_jobs: list[dict[str, Any]]) -> str:
+def _render_file_header(vt: dict[str, Any], active_tab: str, sibling_jobs: list[dict[str, Any]]) -> str:
     sha = vt["sha256"] or vt["job_id"]
     hdr = vt["header"]
     sigs = hdr["local_signal_counts"]
-    total_signals = (
+    capa_cnt = sigs["capa_capabilities"]
+    high_sigs = (
         sigs["yara_non_header_hits"]
         + (1 if sigs["persistence_registry_hits"] > 0 else 0)
         + (1 if sigs["external_dns_queries"] > 0 else 0)
         + (1 if hdr["popular_threat_label"] != "unverified" else 0)
     )
-    ring_cls = "danger" if (sigs["yara_non_header_hits"] > 0 or hdr["popular_threat_label"] != "unverified") else ("warn" if sigs["capa_capabilities"] > 0 else "")
-    job_qp = f"?job_id={quote(vt['job_id'])}"
+    ring_color = "var(--bad)" if high_sigs >= 2 else ("var(--warn)" if capa_cnt > 0 else "var(--accent)")
+    dash = min(238, max(24, int((min(capa_cnt, 50) / 50.0) * 238))) if capa_cnt else 0
+    qp = f"?job_id={quote(vt['job_id'])}"
 
-    job_selector = ""
+    sibling_sel = ""
     if len(sibling_jobs) > 1:
         opts = "".join(
             f'<option value="{html.escape(j["job_id"])}" {"selected" if j["job_id"] == vt["job_id"] else ""}>{html.escape(j["job_id"])} ({html.escape(j["final_status"])})</option>'
             for j in sibling_jobs
         )
-        job_selector = (
-            f'<form method="get" style="display:inline-block;margin-left:12px;">'
-            f'<select name="job_id" onchange="this.form.submit()" style="padding:3px 6px;border-radius:4px;border:1px solid #cbd5e1;">{opts}</select></form>'
-        )
+        sibling_sel = f'<form method="get" style="display:inline;"><select name="job_id" onchange="this.form.submit()" class="filter-input">{opts}</select></form>'
 
-    tag_pills = "".join(
-        f'<span class="pill {"red" if t.startswith("family:") or "persistence" in t or "packed" in t else ""}">{html.escape(t)}</span>'
-        for t in hdr["tags"]
-    )
-    tab_links = "".join(
-        f'<a class="tab {"active" if t == active_tab else ""}" href="/gui/file/{quote(sha)}/{t}{job_qp}">{t.upper()}</a>'
+    rel = vt["relations"]
+    beh = vt["behavior"]
+    det = vt["detection"]
+    pe = vt["details"]["pe_info"]
+    tab_counts = {
+        "detection": len(det["crowdsourced_yara_rules"]),
+        "details": len(pe["sections"]),
+        "relations": rel["behavioral_graph"].get("node_count", 0),
+        "behavior": len(beh["capabilities_capa"]),
+        "community": len(vt["community"]["family_attribution"].get("candidates") or []),
+    }
+    tabs_html = "".join(
+        f'<a class="vt-tab {"active" if t == active_tab else ""}" href="/gui/file/{quote(sha)}/{t}{qp}">{t.upper()} <span class="tab-cnt">{tab_counts[t]}</span></a>'
         for t in VALID_TABS
     )
-    fam_badge = (
-        f'<span class="pill red">Family: {html.escape(hdr["popular_threat_label"])}</span>'
-        if hdr["popular_threat_label"] != "unverified"
-        else f'<span class="pill gray">{html.escape(hdr["family_category"])}</span>'
-    )
-    pack_v = hdr["packing_verdict"]
-    pack_cls = "red" if pack_v == "likely_packed" else ("amber" if "possibly" in pack_v else "green")
+    tags_html = "".join(f'<span class="chip">{html.escape(t)}</span>' for t in hdr["tags"])
 
     return f"""
-    <div class="card summary-card">
-      <div>
-        <div class="score-ring {ring_cls}">
-          <div class="score-num">{sigs['capa_capabilities']}</div>
-          <div class="score-lbl">CAPA Rules</div>
-          <div style="font-size:11px;margin-top:3px;color:#475569;">{total_signals} High Signal{'' if total_signals==1 else 's'}</div>
-        </div>
-        <div style="text-align:center;margin-top:8px;font-size:11px;" class="muted">Cloud AV: unverified</div>
+    <section class="vt-header">
+      <div class="donut-box">
+        <svg class="donut-svg" viewBox="0 0 100 100">
+          <circle cx="50" cy="50" r="38" fill="none" stroke="var(--surface-2)" stroke-width="5"/>
+          <circle cx="50" cy="50" r="38" fill="none" stroke="{ring_color}" stroke-width="5" stroke-dasharray="{dash} 240" stroke-linecap="round" transform="rotate(-90 50 50)"/>
+          <text x="50" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="600" font-family="monospace">{capa_cnt}</text>
+          <text x="50" y="62" text-anchor="middle" fill="var(--text-3)" font-size="8.5" letter-spacing="0.6">CAPA / {high_sigs} SIG</text>
+        </svg>
+        <div class="donut-sub">Cloud AV: unverified</div>
       </div>
+
       <div>
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+        <div class="file-title-row">
+          <div class="file-title">{html.escape(hdr['filename'] or 'Unknown Sample')}</div>
+          <div>{sibling_sel}</div>
+        </div>
+        <div class="sha-line">
+          <span class="sha-code">{html.escape(sha)}</span>
+          <button type="button" class="copy-btn" onclick="copyText('{html.escape(sha, quote=True)}', this)">Copy</button>
+        </div>
+        <div class="meta-strip">
           <div>
-            <div style="font-size:18px;font-weight:700;">{html.escape(hdr['filename'] or 'Unknown Sample')} {job_selector}</div>
-            <div class="hash-line">{html.escape(sha)}</div>
+            <div class="meta-k">Family (Code/YARA)</div>
+            <div class="meta-v">{_status_dot('failed' if hdr['popular_threat_label'] != 'unverified' else 'muted')} {html.escape(str(hdr['popular_threat_label']))}</div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <a class="pill" href="/api/file/{quote(sha)}{job_qp}">Export JSON</a>
-            <a class="pill" href="/api/file/{quote(sha)}/report.md{job_qp}">Export Markdown</a>
+          <div>
+            <div class="meta-k">Packing Heuristic</div>
+            <div class="meta-v">{_status_dot(hdr['packing_verdict'])} {html.escape(str(hdr['packing_verdict']))}</div>
+          </div>
+          <div>
+            <div class="meta-k">Size / Format</div>
+            <div class="meta-v">{_fmt_bytes(hdr['size_bytes'])}</div>
+          </div>
+          <div>
+            <div class="meta-k">Sandbox Status</div>
+            <div class="meta-v">{_status_dot(hdr['sandbox_final_status'])} {html.escape(str(hdr['sandbox_final_status']))} · {html.escape(vt['job_id'][:15])}</div>
           </div>
         </div>
-        <div class="tags">
-          {fam_badge}
-          <span class="pill {pack_cls}">Packing: {html.escape(pack_v)}</span>
-          <span class="pill {'green' if hdr['sandbox_final_status']=='completed' else 'amber'}">Job: {html.escape(hdr['sandbox_final_status'])}</span>
-          {tag_pills}
-        </div>
-        <div class="kv-strip">
-          <div class="kv-item"><div class="k">Size</div><div class="v">{_fmt_bytes(hdr['size_bytes'])}</div></div>
-          <div class="kv-item"><div class="k">File Type</div><div class="v">{_esc(hdr['file_type'])}</div></div>
-          <div class="kv-item"><div class="k">Target Sandbox OS</div><div class="v">{_esc(hdr['windows_target'])}</div></div>
-          <div class="kv-item"><div class="k">External AV Engines</div><div class="v"><span class="muted">unverified (offline)</span></div></div>
-        </div>
+        <div class="tag-row">{tags_html}</div>
       </div>
-    </div>
-    <nav class="tabs">{tab_links}</nav>"""
+    </section>
+    <nav class="vt-tabs">{tabs_html}</nav>"""
 
 
-def _render_detection_tab(vt: dict[str, Any]) -> str:
+def _render_detection(vt: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
     det = vt["detection"]
     local_rows = "".join(
-        f"""<tr>
-          <td><strong>{html.escape(e['engine'])}</strong></td>
-          <td><span class="pill {'green' if e['status'] in ('completed','yara_family_rule','corroborated_static_and_dynamic') else 'amber'}">{html.escape(str(e['status']))}</span></td>
-          <td>{_esc(e['result'])}</td>
-        </tr>"""
+        f"<tr><td><strong>{html.escape(e['engine'])}</strong></td><td>{_status_dot(e['status'])} {html.escape(str(e['status']))}</td><td>{_esc(e['result'])}</td></tr>"
         for e in det["local_engines"]
     )
     sb = det["sandbox_verdicts"]
     col_rows = "".join(
-        f"""<tr><td><code>{html.escape(k)}</code></td><td><span class="pill {'green' if v=='completed' else ('red' if v=='failed' else 'amber')}">{html.escape(str(v))}</span></td></tr>"""
+        f"<tr><td class='mono'>{html.escape(k)}</td><td>{_status_dot(v)} {html.escape(str(v))}</td></tr>"
         for k, v in sb["collector_statuses"].items()
     )
     yara_rows = "".join(
-        f"""<tr>
-          <td><code>{html.escape(str(m.get('rule')))}</code></td>
-          <td>{_esc((m.get('meta') or {}).get('family'))}</td>
-          <td>{_esc((m.get('meta') or {}).get('severity'))}</td>
-          <td>{_esc((m.get('meta') or {}).get('description'))}</td>
-        </tr>"""
+        f"<tr><td class='mono'>{html.escape(str(m.get('rule')))}</td><td>{_esc((m.get('meta') or {}).get('family'))}</td><td>{_esc((m.get('meta') or {}).get('severity'))}</td><td>{_esc((m.get('meta') or {}).get('description'))}</td></tr>"
         for m in det["crowdsourced_yara_rules"]
     ) or '<tr><td colspan="4" class="muted">No YARA rules matched.</td></tr>'
 
-    return f"""
-    <div class="card">
-      <div class="section-title"><span>1. Security Vendors' Analysis (External Cloud AV)</span><span class="pill amber">unverified</span></div>
-      <div class="notice warn">{html.escape(det['security_vendors_analysis']['reason'])} External AV vendor scores are left <strong>unverified</strong> rather than fabricated.</div>
+    html_out = f"""
+    <div id="sec-vendors" class="panel">
+      <div class="panel-head"><span class="panel-title">Security Vendors' Analysis</span><span class="chip">unverified</span></div>
+      <div class="panel-body">
+        <div class="quiet-banner">{html.escape(det['security_vendors_analysis']['reason'])} External AV scores are explicitly left <strong>unverified</strong>.</div>
+      </div>
     </div>
     <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>2. Local MalBox Static &amp; Signature Engines</span></div>
-        <table><thead><tr><th>Engine</th><th>Status</th><th>Result</th></tr></thead><tbody>{local_rows}</tbody></table>
+      <div id="sec-local" class="panel">
+        <div class="panel-head"><span class="panel-title">Local Static &amp; Signature Engines</span></div>
+        <div class="panel-body flush"><table><thead><tr><th>Engine</th><th>State</th><th>Output</th></tr></thead><tbody>{local_rows}</tbody></table></div>
       </div>
-      <div class="card">
-        <div class="section-title"><span>3. Sandboxes' Detections &amp; Collector Coverage</span><span class="pill">{html.escape(str(sb['final_status']))}</span></div>
-        <table><thead><tr><th>Collector</th><th>Status</th></tr></thead><tbody>{col_rows or '<tr><td colspan="2" class="muted">unverified</td></tr>'}</tbody></table>
+      <div id="sec-sandbox" class="panel">
+        <div class="panel-head"><span class="panel-title">Sandbox Collectors</span><span class="panel-note">{html.escape(str(sb['sandbox_name']))}</span></div>
+        <div class="panel-body flush"><table><thead><tr><th>Collector</th><th>Status</th></tr></thead><tbody>{col_rows or '<tr><td colspan="2" class="muted">unverified</td></tr>'}</tbody></table></div>
       </div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>4. Local YARA &amp; Signature Rules ({len(det['crowdsourced_yara_rules'])})</span><span>Sigma Rules: {_esc(det['sigma_rules'])}</span></div>
-      <table><thead><tr><th>Rule Name</th><th>Family Meta</th><th>Severity</th><th>Description</th></tr></thead><tbody>{yara_rows}</tbody></table>
+    <div id="sec-yara" class="panel">
+      <div class="panel-head"><span class="panel-title">Local YARA Rules ({len(det['crowdsourced_yara_rules'])})</span><span class="panel-note">Sigma: {_esc(det['sigma_rules'])}</span></div>
+      <div class="panel-body flush"><table><thead><tr><th>Rule</th><th>Family Meta</th><th>Severity</th><th>Description</th></tr></thead><tbody>{yara_rows}</tbody></table></div>
     </div>"""
+    return html_out, [("sec-vendors", "Security Vendors"), ("sec-local", "Local Engines"), ("sec-sandbox", "Sandbox Collectors"), ("sec-yara", "YARA Rules")]
 
 
-def _render_details_tab(vt: dict[str, Any]) -> str:
+def _render_details(vt: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
     d = vt["details"]
     bp = d["basic_properties"]
     pack = bp["packing_assessment"]
@@ -547,94 +792,117 @@ def _render_details_tab(vt: dict[str, Any]) -> str:
 
     sec_rows = []
     for s in pe["sections"]:
-        ent = s.get("entropy") or 0
-        pct = min(100, max(0, int((float(ent) / 8.0) * 100)))
-        bcls = "high" if float(ent) >= 7.0 else ("med" if float(ent) >= 6.4 else "")
+        ent = float(s.get("entropy") or 0.0)
+        pct = min(100, max(0, int((ent / 8.0) * 100)))
+        bcls = "high" if ent >= 7.0 else ("med" if ent >= 6.4 else "")
         sec_rows.append(
-            f"""<tr>
-              <td><code>{html.escape(str(s.get('name')))}</code></td>
-              <td><code>{html.escape(str(s.get('virtual_address')))}</code></td>
-              <td>{html.escape(str(s.get('virtual_size')))}</td>
-              <td>{html.escape(str(s.get('raw_size')))}</td>
-              <td><span class="bar-wrap"><span class="bar-fill {bcls}" style="width:{pct}%"></span></span><code>{ent}</code></td>
-              <td><code>{html.escape(str(s.get('characteristics')))}</code></td>
-            </tr>"""
+            f"<tr><td class='mono'>{html.escape(str(s.get('name')))}</td><td class='mono'>{html.escape(str(s.get('virtual_address')))}</td><td>{html.escape(str(s.get('virtual_size')))}</td><td>{html.escape(str(s.get('raw_size')))}</td><td><span class='bar-track'><span class='bar-val {bcls}' style='width:{pct}%'></span></span><code>{ent:.4f}</code></td><td class='mono'>{html.escape(str(s.get('characteristics')))}</td></tr>"
         )
 
     imp_blocks = []
     for dll in pe["imported_dlls"]:
-        fns = ", ".join(f.get("name", "") for f in (dll.get("functions") or []) if f.get("name"))
-        imp_blocks.append(f"<details><summary>{html.escape(str(dll.get('dll')))} ({len(dll.get('functions') or [])})</summary><div style='padding:6px 0;font-family:monospace;font-size:12px;'>{html.escape(fns)}</div></details>")
+        fns = dll.get("functions") or []
+        fn_str = ", ".join(f.get("name", "") for f in fns if f.get("name"))
+        imp_blocks.append(f"<details><summary class='mono'>{html.escape(str(dll.get('dll')))} ({len(fns)})</summary><div class='mono' style='padding:6px 0 8px;color:var(--text-2);font-size:12px;'>{html.escape(fn_str)}</div></details>")
 
-    pack_inds = "".join(f"<li>{html.escape(i)}</li>" for i in (pack.get("indicators") or [])) or "<li class='muted'>None</li>"
-    gh_fns = ""
-    if gh["function_analysis"].get("available"):
-        fn_rows = "".join(
-            f"<tr><td><code>{html.escape(str(f['name']))}</code></td><td><code>{html.escape(str(f['entry']))}</code></td><td>{html.escape(str(f['malicious_logic_verdict']))}</td><td>{html.escape(str(f['c2_communication']))}</td><td>{html.escape(str(f['config_or_payload_encryption']))}</td><td>{html.escape('; '.join(f.get('evidence') or []))}</td></tr>"
-            for f in (gh["function_analysis"].get("functions") or [])[:25]
-        )
-        decomp_blocks = "".join(
-            f"<details><summary>{html.escape(str(dp['file']))}</summary><pre class='code-box'>{html.escape(str(dp['snippet']))}</pre></details>"
-            for dp in (gh.get("decompiled_previews") or [])
-        )
-        gh_fns = (
-            f"<table><thead><tr><th>Function</th><th>Entry</th><th>Verdict</th><th>C2</th><th>Config Crypto</th><th>ASM/C Evidence</th></tr></thead><tbody>{fn_rows}</tbody></table>"
-            + (f"<h4 style='margin:14px 0 6px;'>Decompiled C Previews</h4>{decomp_blocks}" if decomp_blocks else "")
-        )
+    pack_notes = "".join(f"<li>{html.escape(i)}</li>" for i in (pack.get("indicators") or [])) or "<li class='muted'>None</li>"
+
+    # Ghidra split-pane ASM + C viewer
+    code_pairs = gh.get("code_pairs") or []
+    if code_pairs:
+        pair_blocks = []
+        for idx, cp in enumerate(code_pairs):
+            ev_txt = " · ".join(cp.get("evidence") or []) or "No flagged pattern"
+            open_attr = " open" if idx < 2 else ""
+            pair_blocks.append(
+                f"""<details{open_attr} style="border-bottom:1px solid var(--border);padding:8px 0;">
+                  <summary class="mono" style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>{_status_dot(cp['verdict'])} {html.escape(str(cp['name']))} @ {html.escape(str(cp['entry']))}</span>
+                    <span class="chip">C2={html.escape(str(cp['c2']))} · Crypto={html.escape(str(cp['crypto']))}</span>
+                  </summary>
+                  <div style="font-size:12px;color:var(--text-2);margin:6px 0;">{html.escape(ev_txt)}</div>
+                  <div class="split-grid">
+                    <div>
+                      <div class="split-pane-lbl">Assembly (disassembly.txt)</div>
+                      <pre class="code-viewer">{html.escape(cp.get('asm') or 'Unavailable')}</pre>
+                    </div>
+                    <div>
+                      <div class="split-pane-lbl">Decompiled C ({html.escape(str(cp.get('c_file') or 'none'))})</div>
+                      <pre class="code-viewer">{html.escape(cp.get('c_code') or 'Not decompiled / unavailable')}</pre>
+                    </div>
+                  </div>
+                </details>"""
+            )
+        gh_body = "".join(pair_blocks)
+    elif gh["function_analysis"].get("available"):
+        gh_body = f"<div class='panel-note'>Analyzed {gh['function_analysis'].get('analyzed_function_count', 0)} functions (no ASM/C preview blocks cached).</div>"
     else:
-        gh_fns = f'<div class="notice warn"><strong>Ghidra Reverse Engineering:</strong> <code>{html.escape(str(gh["status"]))}</code> ({html.escape(str(gh["export_assessment"]))})<br>Reason: {_esc(gh.get("log_error"))}</div>'
+        gh_body = f"<div class='quiet-banner warn'>Ghidra status: <code>{html.escape(str(gh['status']))}</code> ({html.escape(str(gh['export_assessment']))}) — {_esc(gh.get('log_error'))}</div>"
 
-    return f"""
+    str_lines = st["preview"]
+    str_rows = "".join(f"<tr><td class='mono' style='color:var(--text-3);width:48px;'>{i+1}</td><td class='mono'>{html.escape(line)}</td></tr>" for i, line in enumerate(str_lines))
+
+    html_out = f"""
     <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>1. Basic Properties</span></div>
-        <table><tbody>
-          <tr><th>MD5</th><td><code>{_esc(bp['md5'])}</code></td></tr>
-          <tr><th>SHA-1</th><td><code>{_esc(bp['sha1'])}</code></td></tr>
-          <tr><th>SHA-256</th><td><code>{_esc(bp['sha256'])}</code></td></tr>
-          <tr><th>SSDEEP / TLSH</th><td>{_esc(bp['ssdeep'])} / {_esc(bp['tlsh'])}</td></tr>
-          <tr><th>File Type / Magic</th><td>{_esc(bp['file_type'])} ({_esc(bp['magic'])})</td></tr>
-          <tr><th>File Size</th><td>{_fmt_bytes(bp['file_size'])}</td></tr>
-          <tr><th>Whole-File Entropy</th><td><code>{html.escape(str(bp['entropy']))}</code></td></tr>
-          <tr><th>Packing Assessment</th><td><span class="pill {'red' if pack.get('packed_suspected') else 'green'}">{html.escape(str(pack.get('verdict')))}</span> ({html.escape(str(pack.get('recommendation')))})<ul>{pack_inds}</ul></td></tr>
-        </tbody></table>
+      <div id="sec-basic" class="panel">
+        <div class="panel-head"><span class="panel-title">Basic Properties</span></div>
+        <div class="panel-body flush">
+          <table class="kv-table"><tbody>
+            <tr><th>MD5</th><td class="mono">{_esc(bp['md5'])}</td></tr>
+            <tr><th>SHA-1</th><td class="mono">{_esc(bp['sha1'])}</td></tr>
+            <tr><th>SHA-256</th><td class="mono">{_esc(bp['sha256'])}</td></tr>
+            <tr><th>SSDEEP / TLSH</th><td class="mono">{_esc(bp['ssdeep'])} / {_esc(bp['tlsh'])}</td></tr>
+            <tr><th>File Type / Magic</th><td>{_esc(bp['file_type'])} ({_esc(bp['magic'])})</td></tr>
+            <tr><th>File Size</th><td>{_fmt_bytes(bp['file_size'])}</td></tr>
+            <tr><th>Entropy &amp; Packing</th><td><code style="margin-right:8px;">{html.escape(str(bp['entropy']))}</code> {_status_dot(str(pack.get('verdict')))} <strong>{html.escape(str(pack.get('verdict')))}</strong><ul style="margin:6px 0 0 16px;padding:0;color:var(--text-2);font-size:12px;">{pack_notes}</ul></td></tr>
+          </tbody></table>
+        </div>
       </div>
-      <div class="card">
-        <div class="section-title"><span>2. History &amp; Names &amp; Signature</span></div>
-        <table><tbody>
-          <tr><th>Job ID</th><td><code>{html.escape(str(hist['job_id']))}</code></td></tr>
-          <tr><th>Analysis Start (UTC)</th><td><code>{_esc(hist['first_submission_in_lab'])}</code></td></tr>
-          <tr><th>Dynamic Window (UTC)</th><td><code>{_esc(hist['dynamic_started_at'])}</code> &rarr; <code>{_esc(hist['dynamic_completed_at'])}</code></td></tr>
-          <tr><th>Observed Duration</th><td>{html.escape(str(hist['actual_observation_seconds']))}s (configured: {html.escape(str(hist['configured_observation_seconds']))}s)</td></tr>
-          <tr><th>Target OS</th><td>{_esc(hist['target_os'])}</td></tr>
-          <tr><th>Submitted Names</th><td>{', '.join(html.escape(n) for n in d['names']) or '<span class="muted">—</span>'}</td></tr>
-          <tr><th>Signature Info</th><td>{'Unsigned (no Authenticode directory)' if isinstance(d['signature_info'], dict) and not d['signature_info'].get('has_authenticode_directory') else _esc(d['signature_info'])}</td></tr>
-        </tbody></table>
+      <div id="sec-history" class="panel">
+        <div class="panel-head"><span class="panel-title">History, Names &amp; Signature</span></div>
+        <div class="panel-body flush">
+          <table class="kv-table"><tbody>
+            <tr><th>Job ID</th><td class="mono">{html.escape(str(hist['job_id']))}</td></tr>
+            <tr><th>Analysis Start (UTC)</th><td class="mono">{_esc(hist['first_submission_in_lab'])}</td></tr>
+            <tr><th>Dynamic Window</th><td class="mono">{_esc(hist['dynamic_started_at'])} &rarr; {_esc(hist['dynamic_completed_at'])}</td></tr>
+            <tr><th>Observed Duration</th><td>{html.escape(str(hist['actual_observation_seconds']))}s (configured: {html.escape(str(hist['configured_observation_seconds']))}s)</td></tr>
+            <tr><th>Target OS</th><td>{_esc(hist['target_os'])}</td></tr>
+            <tr><th>Names</th><td class="mono">{', '.join(html.escape(n) for n in d['names']) or '<span class="muted">—</span>'}</td></tr>
+            <tr><th>Signature Info</th><td>{'Unsigned (no Authenticode directory)' if isinstance(d['signature_info'], dict) and not d['signature_info'].get('has_authenticode_directory') else _esc(d['signature_info'])}</td></tr>
+          </tbody></table>
+        </div>
       </div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>3. Portable Executable (PE) Header, Sections &amp; Imports</span></div>
-      <div class="kv-strip" style="margin-top:0;padding-top:0;border-top:0;margin-bottom:14px;">
-        <div class="kv-item"><div class="k">Architecture</div><div class="v">{_esc(pe['architecture'])}</div></div>
-        <div class="kv-item"><div class="k">Compilation Time</div><div class="v">{_esc(pe['compilation_timestamp_utc'])}</div></div>
-        <div class="kv-item"><div class="k">Entry Point</div><div class="v"><code>{_esc(pe['entry_point_rva'])}</code></div></div>
-        <div class="kv-item"><div class="k">Image Base</div><div class="v"><code>{_esc(pe['image_base'])}</code></div></div>
+
+    <div id="sec-pe" class="panel">
+      <div class="panel-head"><span class="panel-title">Portable Executable Info</span><span class="panel-note">{_esc(pe['architecture'])} · Entry {html.escape(str(pe['entry_point_rva']))} · Base {html.escape(str(pe['image_base']))} · Compiled {html.escape(str(pe['compilation_timestamp_utc']))}</span></div>
+      <div class="panel-body flush">
+        <table><thead><tr><th>Section</th><th>VirtAddr</th><th>VirtSize</th><th>RawSize</th><th>Entropy</th><th>Characteristics</th></tr></thead><tbody>{''.join(sec_rows) or '<tr><td colspan="6" class="muted">Not a PE or unverified</td></tr>'}</tbody></table>
       </div>
-      <table><thead><tr><th>Section</th><th>VirtAddr</th><th>VirtSize</th><th>RawSize</th><th>Entropy</th><th>Characteristics</th></tr></thead><tbody>{''.join(sec_rows) or '<tr><td colspan="6" class="muted">Not a PE or unverified</td></tr>'}</tbody></table>
-      <h4 style="margin:14px 0 6px;">Imported DLLs ({len(pe['imported_dlls'])}) &amp; Exports ({len(pe['exports'])})</h4>
-      {''.join(imp_blocks) or '<div class="muted">No imports recorded.</div>'}
+      <div class="panel-body" style="border-top:1px solid var(--border);">
+        <div class="panel-title" style="margin-bottom:8px;">Imported Libraries ({len(pe['imported_dlls'])}) &amp; Exports ({len(pe['exports'])})</div>
+        {''.join(imp_blocks) or '<div class="muted">No imports recorded.</div>'}
+      </div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>4. Ghidra Headless Assembly &amp; Decompiled C Inspection</span></div>
-      {gh_fns}
+
+    <div id="sec-ghidra" class="panel">
+      <div class="panel-head"><span class="panel-title">Ghidra Assembly &amp; Decompiled C Explorer</span><span class="panel-note">Total functions: {html.escape(str(gh['function_count']))} · {html.escape(str(gh['export_assessment']))}</span></div>
+      <div class="panel-body">{gh_body}</div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>5. Strings Preview ({html.escape(str(st['source']))}, total={html.escape(str(st['count']))})</span></div>
-      <pre class="code-box">{html.escape(chr(10).join(st['preview']))}</pre>
+
+    <div id="sec-strings" class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Strings ({html.escape(str(st['source']))}, total={html.escape(str(st['count']))})</span>
+        <input id="str-filter" class="filter-input" placeholder="Filter preview strings..." oninput="filterTable('str-filter', 'strings-tbl')" />
+      </div>
+      <div class="panel-body flush" style="max-height:320px;overflow:auto;">
+        <table id="strings-tbl"><tbody>{str_rows or '<tr><td class="muted">None</td></tr>'}</tbody></table>
+      </div>
     </div>"""
+    return html_out, [("sec-basic", "Basic Properties"), ("sec-history", "History & Signature"), ("sec-pe", "PE Info"), ("sec-ghidra", "Ghidra ASM + C"), ("sec-strings", "Strings")]
 
 
-def _render_relations_tab(vt: dict[str, Any]) -> str:
+def _render_relations(vt: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
     rel = vt["relations"]
     bg = rel["behavioral_graph"]
     doms = rel["contacted_domains"]
@@ -642,340 +910,371 @@ def _render_relations_tab(vt: dict[str, Any]) -> str:
 
     dom_rows = []
     for q in doms["external_queries"]:
-        dom_rows.append(f"<tr><td><strong><code>{html.escape(str(q.get('query_name')))}</code></strong></td><td><span class='pill red'>external_query</span></td><td>{html.escape(str(q.get('process_name')))} (PID {html.escape(str(q.get('pid')))})</td><td><code>{html.escape(str(q.get('query_results')))}</code> (status {html.escape(str(q.get('query_status')))})</td></tr>")
+        dom_rows.append(f"<tr><td class='mono'><strong>{html.escape(str(q.get('query_name')))}</strong></td><td>{_status_dot('failed')} external_query</td><td class='mono'>{html.escape(str(q.get('process_name')))} ({html.escape(str(q.get('pid')))})</td><td class='mono'>{html.escape(str(q.get('query_results')))} (status {html.escape(str(q.get('query_status')))})</td></tr>")
     for q in doms["local_hostname_lookups"]:
-        dom_rows.append(f"<tr><td><code>{html.escape(str(q.get('query_name')))}</code></td><td><span class='pill gray'>local_hostname_lookup</span></td><td>{html.escape(str(q.get('process_name')))} (PID {html.escape(str(q.get('pid')))})</td><td><code>{html.escape(str(q.get('query_results')))}</code></td></tr>")
+        dom_rows.append(f"<tr><td class='mono'>{html.escape(str(q.get('query_name')))}</td><td>{_status_dot('muted')} local_hostname</td><td class='mono'>{html.escape(str(q.get('process_name')))} ({html.escape(str(q.get('pid')))})</td><td class='mono'>{html.escape(str(q.get('query_results')))}</td></tr>")
     for sd in doms["static_candidates"]:
-        dom_rows.append(f"<tr><td><code>{html.escape(str(sd))}</code></td><td><span class='pill amber'>static_candidate</span></td><td>—</td><td class='muted'>String extraction only</td></tr>")
+        dom_rows.append(f"<tr><td class='mono'>{html.escape(str(sd))}</td><td>{_status_dot('partial')} static_candidate</td><td>—</td><td class='muted'>Strings</td></tr>")
 
     ip_rows = []
     for c in ips["sample_attributed"] + ips["unattributed"]:
         cls = c.get("classification", "unattributed_traffic")
-        ip_rows.append(f"<tr><td><code>{html.escape(str(c.get('dst_ip')))}:{html.escape(str(c.get('dst_port')))}</code></td><td><code>{html.escape(str(c.get('protocol')))}</code></td><td><span class='pill'>{html.escape(str(cls))}</span></td><td>PID {html.escape(str(c.get('pid')))}</td></tr>")
+        ip_rows.append(f"<tr><td class='mono'>{html.escape(str(c.get('dst_ip')))}:{html.escape(str(c.get('dst_port')))}</td><td class='mono'>{html.escape(str(c.get('protocol')))}</td><td>{html.escape(str(cls))}</td><td class='mono'>PID {html.escape(str(c.get('pid')))}</td></tr>")
     for si in ips["static_candidates"]:
-        ip_rows.append(f"<tr><td><code>{html.escape(str(si))}</code></td><td>—</td><td><span class='pill amber'>static_candidate</span></td><td>String extraction</td></tr>")
+        ip_rows.append(f"<tr><td class='mono'>{html.escape(str(si))}</td><td>—</td><td>static_candidate</td><td>Strings</td></tr>")
 
     drop_rows = "".join(
-        f"<tr><td><strong>{html.escape(str(df.get('filename')))}</strong></td><td><code>{html.escape(str(df.get('path')))}</code></td><td>{_fmt_bytes(df.get('size_bytes'))}</td><td><code>{_esc(df.get('sha256'))}</code></td></tr>"
+        f"<tr><td class='mono'><strong>{html.escape(str(df.get('filename')))}</strong></td><td class='mono'>{html.escape(str(df.get('path')))}</td><td>{_fmt_bytes(df.get('size_bytes'))}</td><td class='mono'>{_esc(df.get('sha256'))}</td></tr>"
         for df in rel["dropped_files"]
-    ) or '<tr><td colspan="4" class="muted">No dropped file metadata recorded.</td></tr>'
+    ) or '<tr><td colspan="4" class="muted">None recorded.</td></tr>'
 
     reg_rows = "".join(
-        f"<tr><td><code>{html.escape(str(r.get('operation')))}</code></td><td><code>{html.escape(str(r.get('target_object')))}</code></td><td><code>{html.escape(str(r.get('details')))}</code></td><td>PID {html.escape(str(r.get('pid')))}</td></tr>"
+        f"<tr><td class='mono'>{html.escape(str(r.get('operation')))}</td><td class='mono'>{html.escape(str(r.get('target_object')))}</td><td class='mono'>{html.escape(str(r.get('details')))}</td><td class='mono'>PID {html.escape(str(r.get('pid')))}</td></tr>"
         for r in rel["persistence_registry_keys"]
-    ) or '<tr><td colspan="4" class="muted">No persistence registry keys observed.</td></tr>'
+    ) or '<tr><td colspan="4" class="muted">None observed.</td></tr>'
 
     graph_json = _safe_json_for_script({"nodes": bg.get("nodes", []), "edges": bg.get("edges", [])})
     excl = bg.get("excluded_noise") or {}
 
-    return f"""
-    <div class="card">
-      <div class="section-title">
-        <span>1. Behavioral &amp; Relations Graph ({bg.get('node_count', 0)} nodes, {bg.get('edge_count', 0)} edges)</span>
-        <span class="muted">Click any node to inspect details &bull; Control/Tcpip OS noise excluded ({html.escape(str(excl.get('filtered_network_control_and_os_events', 0)))} net, {html.escape(str(excl.get('filtered_registry_noise_events', 0)))} reg)</span>
+    html_out = f"""
+    <div id="sec-graph" class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Relations Graph ({bg.get('node_count', 0)} nodes, {bg.get('edge_count', 0)} edges)</span>
+        <span class="panel-note">Excluded noise: {html.escape(str(excl.get('filtered_network_control_and_os_events', 0)))} control/OS net · {html.escape(str(excl.get('filtered_registry_noise_events', 0)))} Tcpip/OS registry</span>
       </div>
-      <div class="graph-controls" id="graph-controls">
-        <button class="graph-btn" type="button" onclick="vtGraphZoom(1.15)">Zoom +</button>
-        <button class="graph-btn" type="button" onclick="vtGraphZoom(0.87)">Zoom -</button>
-        <button class="graph-btn" type="button" onclick="vtGraphReset()">Reset View</button>
-        <span style="margin-left:8px;font-size:12px;" class="muted">Legend:</span>
-        <span class="pill" style="background:#1d4ed8;color:#fff;">Sample</span>
-        <span class="pill" style="background:#dc2626;color:#fff;">Family / Persistence / YARA</span>
-        <span class="pill" style="background:#059669;color:#fff;">Process / Ghidra</span>
-        <span class="pill" style="background:#d97706;color:#fff;">Domain / IP</span>
-        <span class="pill" style="background:#7c3aed;color:#fff;">Dropped File</span>
-      </div>
-      <div class="graph-shell">
-        <div class="graph-canvas-wrap">
-          <svg id="vt-graph-svg" width="100%" height="460" viewBox="-460 -250 920 500" style="cursor:grab;"></svg>
+      <div class="graph-wrap">
+        <div class="graph-canvas">
+          <div class="graph-toolbar">
+            <button type="button" class="btn" onclick="agZoom(1.15)">+</button>
+            <button type="button" class="btn" onclick="agZoom(0.87)">-</button>
+            <button type="button" class="btn" onclick="agReset()">Reset</button>
+            <button type="button" class="btn active" data-filter="all" onclick="agFilter('all', this)">All</button>
+            <button type="button" class="btn" data-filter="network" onclick="agFilter('network', this)">Network</button>
+            <button type="button" class="btn" data-filter="files" onclick="agFilter('files', this)">Files</button>
+            <button type="button" class="btn" data-filter="registry" onclick="agFilter('registry', this)">Registry</button>
+            <button type="button" class="btn" data-filter="ghidra" onclick="agFilter('ghidra', this)">Ghidra</button>
+          </div>
+          <svg id="ag-graph" width="100%" height="470" viewBox="-460 -250 920 500" style="cursor:grab;display:block;"></svg>
         </div>
-        <aside class="inspector" id="node-inspector">
-          <strong>Node Inspector</strong>
-          <p class="muted" style="margin-top:6px;">Click a node in the graph to view its SHA-256, command line, domain status, dropped file path, or registry target value.</p>
+        <aside class="graph-inspector" id="ag-inspector">
+          <div class="rail-heading" style="padding:0 0 8px;">Inspector</div>
+          <div class="muted">Click any node in the graph canvas to inspect its forensic attributes.</div>
         </aside>
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-title"><span>2. Contacted Domains ({len(dom_rows)})</span></div>
-      <table><thead><tr><th>Domain / Host</th><th>Classification</th><th>Process</th><th>Resolution / Status</th></tr></thead><tbody>{''.join(dom_rows) or '<tr><td colspan="4" class="muted">None observed</td></tr>'}</tbody></table>
+    <div id="sec-domains" class="panel">
+      <div class="panel-head"><span class="panel-title">Contacted Domains ({len(dom_rows)})</span></div>
+      <div class="panel-body flush"><table><thead><tr><th>Domain / Host</th><th>Classification</th><th>Process</th><th>Resolution</th></tr></thead><tbody>{''.join(dom_rows) or '<tr><td colspan="4" class="muted">None observed</td></tr>'}</tbody></table></div>
     </div>
 
     <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>3. Contacted IP Addresses ({len(ip_rows)})</span></div>
-        <div style="font-size:12px;margin-bottom:8px;" class="muted">Excluded MalBox Gateway/control traffic: {ips['excluded_control_traffic_count']} &bull; Excluded Windows background: {ips['excluded_os_background_count']}</div>
-        <table><thead><tr><th>Endpoint</th><th>Proto</th><th>Classification</th><th>Attribution</th></tr></thead><tbody>{''.join(ip_rows) or '<tr><td colspan="4" class="muted">No sample-attributed remote IP connections observed (isolated Net 2).</td></tr>'}</tbody></table>
+      <div id="sec-ips" class="panel">
+        <div class="panel-head"><span class="panel-title">Contacted IP Addresses ({len(ip_rows)})</span><span class="panel-note">Excluded control: {ips['excluded_control_traffic_count']} · bg: {ips['excluded_os_background_count']}</span></div>
+        <div class="panel-body flush"><table><thead><tr><th>Endpoint</th><th>Proto</th><th>Class</th><th>PID</th></tr></thead><tbody>{''.join(ip_rows) or '<tr><td colspan="4" class="muted">No sample-attributed remote connections (isolated Net 2).</td></tr>'}</tbody></table></div>
       </div>
-      <div class="card">
-        <div class="section-title"><span>4. Contacted URLs &amp; Parent/Bundled Relations</span></div>
-        <table><tbody>
-          <tr><th>Observed / Static URLs</th><td>{', '.join(html.escape(u) for u in rel['contacted_urls']) or '<span class="muted">None observed (HTTP payload URLs unverified when host unreachable)</span>'}</td></tr>
-          <tr><th>Execution Parents</th><td>{_esc(rel['execution_parents'])}</td></tr>
-          <tr><th>Bundled Files</th><td>{_esc(rel['bundled_files'])}</td></tr>
-        </tbody></table>
+      <div id="sec-urls" class="panel">
+        <div class="panel-head"><span class="panel-title">Contacted URLs &amp; File Parents</span></div>
+        <div class="panel-body flush">
+          <table class="kv-table"><tbody>
+            <tr><th>URLs</th><td class="mono">{', '.join(html.escape(u) for u in rel['contacted_urls']) or '<span class="muted">unverified / none observed</span>'}</td></tr>
+            <tr><th>Execution Parents</th><td>{_esc(rel['execution_parents'])}</td></tr>
+            <tr><th>Bundled Files</th><td>{_esc(rel['bundled_files'])}</td></tr>
+          </tbody></table>
+        </div>
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-title"><span>5. Dropped Files ({len(rel['dropped_files'])})</span></div>
-      <table><thead><tr><th>Filename</th><th>Sandbox Path</th><th>Size</th><th>SHA-256</th></tr></thead><tbody>{drop_rows}</tbody></table>
+    <div id="sec-dropped" class="panel">
+      <div class="panel-head"><span class="panel-title">Dropped Files ({len(rel['dropped_files'])})</span></div>
+      <div class="panel-body flush"><table><thead><tr><th>Name</th><th>Sandbox Path</th><th>Size</th><th>SHA-256</th></tr></thead><tbody>{drop_rows}</tbody></table></div>
     </div>
 
-    <div class="card">
-      <div class="section-title"><span>6. Modified Persistence Registry Keys ({len(rel['persistence_registry_keys'])})</span><span class="pill green">Noise filtered: {rel['registry_noise_filtered_count']} OS/Tcpip lookups</span></div>
-      <table><thead><tr><th>Operation</th><th>Target Key / Value</th><th>Data</th><th>Attribution</th></tr></thead><tbody>{reg_rows}</tbody></table>
+    <div id="sec-registry" class="panel">
+      <div class="panel-head"><span class="panel-title">Modified Persistence Registry Keys ({len(rel['persistence_registry_keys'])})</span><span class="chip">OS/Tcpip noise filtered: {rel['registry_noise_filtered_count']}</span></div>
+      <div class="panel-body flush"><table><thead><tr><th>Op</th><th>Target Object</th><th>Value Data</th><th>PID</th></tr></thead><tbody>{reg_rows}</tbody></table></div>
     </div>
 
     <script>
     (function() {{
       const GRAPH = {graph_json};
-      const svg = document.getElementById("vt-graph-svg");
-      const inspector = document.getElementById("node-inspector");
-      const COLORS = {{
-        sample: "#2563eb",
-        family: "#dc2626",
-        process: "#059669",
-        ghidra_function: "#0d9488",
-        yara_rule: "#b91c1c",
-        capability_group: "#4f46e5",
-        domain: "#d97706",
-        network_endpoint: "#ea580c",
-        static_url: "#f59e0b",
-        dropped_file: "#7c3aed",
-        registry_persistence: "#e11d48",
-        memory_dump: "#64748b"
+      const svg = document.getElementById('ag-graph');
+      const insp = document.getElementById('ag-inspector');
+      const ACCENTS = {{
+        sample: '#7aa2f7', family: '#f87171', process: '#34d399', ghidra_function: '#38bdf8',
+        yara_rule: '#fb7185', capability_group: '#818cf8', domain: '#fbbf24',
+        network_endpoint: '#fb923c', static_url: '#f59e0b', dropped_file: '#a78bfa',
+        registry_persistence: '#f43f5e', memory_dump: '#94a3b8'
+      }};
+      const LABELS = {{
+        sample: 'SAMPLE', family: 'FAMILY', process: 'PROCESS', ghidra_function: 'GHIDRA',
+        yara_rule: 'YARA', capability_group: 'CAPA', domain: 'DNS', network_endpoint: 'IP',
+        static_url: 'URL', dropped_file: 'FILE', registry_persistence: 'REGISTRY', memory_dump: 'MEM'
       }};
       const nodes = GRAPH.nodes || [];
       const edges = GRAPH.edges || [];
       const pos = {{}};
-      const sampleNode = nodes.find(n => n.type === "sample") || nodes[0];
-      const others = nodes.filter(n => n !== sampleNode);
-      if (sampleNode) pos[sampleNode.id] = {{ x: 0, y: 0 }};
-
-      // Group around rings cleanly without overlapping
-      const count = others.length || 1;
-      others.forEach((n, idx) => {{
-        const ring = n.type === "process" || n.type === "family" ? 135 : 230 + (idx % 2) * 55;
-        const angle = (2 * Math.PI * idx) / count - Math.PI / 2;
-        pos[n.id] = {{ x: Math.cos(angle) * ring * 1.35, y: Math.sin(angle) * ring * 0.9 }};
+      const center = nodes.find(n => n.type === 'sample') || nodes[0];
+      const rest = nodes.filter(n => n !== center);
+      if (center) pos[center.id] = {{ x: 0, y: 0 }};
+      rest.forEach((n, idx) => {{
+        const ring = (n.type === 'process' || n.type === 'family') ? 148 : 245 + (idx % 2) * 58;
+        const angle = (2 * Math.PI * idx) / (rest.length || 1) - Math.PI / 2;
+        pos[n.id] = {{ x: Math.cos(angle) * ring * 1.32, y: Math.sin(angle) * ring * 0.92 }};
       }});
 
       let vb = {{ x: -460, y: -250, w: 920, h: 500 }};
-      function applyVB() {{ svg.setAttribute("viewBox", `${{vb.x}} ${{vb.y}} ${{vb.w}} ${{vb.h}}`); }}
-      window.vtGraphZoom = function(factor) {{
-        const nw = vb.w / factor, nh = vb.h / factor;
-        vb.x += (vb.w - nw) / 2; vb.y += (vb.h - nh) / 2; vb.w = nw; vb.h = nh; applyVB();
-      }};
-      window.vtGraphReset = function() {{ vb = {{ x: -460, y: -250, w: 920, h: 500 }}; applyVB(); }};
+      function applyVB() {{ svg.setAttribute('viewBox', `${{vb.x}} ${{vb.y}} ${{vb.w}} ${{vb.h}}`); }}
+      window.agZoom = f => {{ const nw = vb.w / f, nh = vb.h / f; vb.x += (vb.w - nw)/2; vb.y += (vb.h - nh)/2; vb.w = nw; vb.h = nh; applyVB(); }};
+      window.agReset = () => {{ vb = {{ x: -460, y: -250, w: 920, h: 500 }}; applyVB(); }};
 
-      let dragging = false, startPt = null;
-      svg.addEventListener("mousedown", e => {{ if (e.target === svg) {{ dragging = true; startPt = {{ x: e.clientX, y: e.clientY }}; }} }});
-      window.addEventListener("mousemove", e => {{
-        if (!dragging || !startPt) return;
-        const scale = vb.w / svg.clientWidth;
-        vb.x -= (e.clientX - startPt.x) * scale;
-        vb.y -= (e.clientY - startPt.y) * scale;
-        startPt = {{ x: e.clientX, y: e.clientY }};
+      function matchesGroup(type, grp) {{
+        if (grp === 'all' || type === 'sample') return true;
+        if (grp === 'network') return type === 'domain' || type === 'network_endpoint' || type === 'static_url' || type === 'process';
+        if (grp === 'files') return type === 'dropped_file' || type === 'process';
+        if (grp === 'registry') return type === 'registry_persistence' || type === 'process';
+        if (grp === 'ghidra') return type === 'ghidra_function' || type === 'family';
+        return true;
+      }}
+      function escJs(v) {{ return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }}
+
+      let activeFilter = 'all';
+      window.agFilter = (grp, btn) => {{
+        activeFilter = grp;
+        document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b === btn));
+        render();
+      }};
+
+      let dragging = false, start = null;
+      svg.addEventListener('mousedown', e => {{ if (e.target === svg) {{ dragging = true; start = {{ x: e.clientX, y: e.clientY }}; }} }});
+      window.addEventListener('mousemove', e => {{
+        if (!dragging || !start) return;
+        const sc = vb.w / (svg.clientWidth || 920);
+        vb.x -= (e.clientX - start.x) * sc;
+        vb.y -= (e.clientY - start.y) * sc;
+        start = {{ x: e.clientX, y: e.clientY }};
         applyVB();
       }});
-      window.addEventListener("mouseup", () => {{ dragging = false; }});
+      window.addEventListener('mouseup', () => {{ dragging = false; }});
 
-      function escHtml(val) {{
-        return String(val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-      }}
+      function render() {{
+        svg.innerHTML = '';
+        const ns = 'http://www.w3.org/2000/svg';
+        const visibleIds = new Set(nodes.filter(n => matchesGroup(n.type, activeFilter)).map(n => n.id));
+        edges.forEach(ed => {{
+          if (!visibleIds.has(ed.source) || !visibleIds.has(ed.target)) return;
+          const s = pos[ed.source], t = pos[ed.target];
+          if (!s || !t) return;
+          const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
+          const path = document.createElementNS(ns, 'path');
+          path.setAttribute('d', `M ${{s.x}} ${{s.y}} Q ${{mx}} ${{s.y}} ${{t.x}} ${{t.y}}`);
+          path.setAttribute('fill', 'none');
+          path.setAttribute('stroke', ed.attribution === 'static_unverified' ? 'var(--text-3)' : 'var(--border-strong)');
+          path.setAttribute('stroke-width', '1.3');
+          if (ed.attribution === 'static_unverified') path.setAttribute('stroke-dasharray', '4 3');
+          svg.appendChild(path);
 
-      const ns = "http://www.w3.org/2000/svg";
-      edges.forEach(ed => {{
-        const s = pos[ed.source], t = pos[ed.target];
-        if (!s || !t) return;
-        const line = document.createElementNS(ns, "line");
-        line.setAttribute("x1", s.x); line.setAttribute("y1", s.y);
-        line.setAttribute("x2", t.x); line.setAttribute("y2", t.y);
-        line.setAttribute("stroke", ed.attribution === "static_unverified" ? "#94a3b8" : "#475569");
-        line.setAttribute("stroke-width", "1.6");
-        if (ed.attribution === "static_unverified") line.setAttribute("stroke-dasharray", "4 4");
-        svg.appendChild(line);
-
-        const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
-        const lbl = document.createElementNS(ns, "text");
-        lbl.setAttribute("x", mx); lbl.setAttribute("y", my - 4);
-        lbl.setAttribute("fill", "#94a3b8");
-        lbl.setAttribute("font-size", "9.5");
-        lbl.setAttribute("text-anchor", "middle");
-        lbl.textContent = ed.relation;
-        svg.appendChild(lbl);
-      }});
-
-      nodes.forEach(n => {{
-        const p = pos[n.id]; if (!p) return;
-        const g = document.createElementNS(ns, "g");
-        g.style.cursor = "pointer";
-        const c = document.createElementNS(ns, "circle");
-        c.setAttribute("cx", p.x); c.setAttribute("cy", p.y);
-        c.setAttribute("r", n.type === "sample" ? "24" : "16");
-        c.setAttribute("fill", COLORS[n.type] || "#3b82f6");
-        c.setAttribute("stroke", "#f8fafc"); c.setAttribute("stroke-width", "2");
-        const txt = document.createElementNS(ns, "text");
-        txt.setAttribute("x", p.x); txt.setAttribute("y", p.y + (n.type === "sample" ? 38 : 30));
-        txt.setAttribute("fill", "#e2e8f0");
-        txt.setAttribute("font-size", "11");
-        txt.setAttribute("text-anchor", "middle");
-        const shortLbl = String(n.label || n.id);
-        txt.textContent = shortLbl.length > 26 ? shortLbl.slice(0, 23) + "..." : shortLbl;
-        g.appendChild(c); g.appendChild(txt);
-        g.addEventListener("click", () => {{
-          const cleanEntries = Object.entries(n).map(([k, v]) => `<tr><th>${{escHtml(k)}}</th><td><code>${{escHtml(typeof v === 'object' ? JSON.stringify(v) : v)}}</code></td></tr>`).join("");
-          inspector.innerHTML = `<strong>${{escHtml(n.type)}}</strong><table style="margin-top:8px;"><tbody>${{cleanEntries}}</tbody></table>`;
+          const lbl = document.createElementNS(ns, 'text');
+          lbl.setAttribute('x', (s.x + mx) / 2); lbl.setAttribute('y', (s.y + my) / 2 - 4);
+          lbl.setAttribute('fill', 'var(--text-3)'); lbl.setAttribute('font-size', '8.5'); lbl.setAttribute('font-family', 'monospace');
+          lbl.setAttribute('text-anchor', 'middle');
+          lbl.textContent = ed.relation;
+          svg.appendChild(lbl);
         }});
-        svg.appendChild(g);
-      }});
+
+        nodes.forEach(n => {{
+          if (!visibleIds.has(n.id)) return;
+          const p = pos[n.id]; if (!p) return;
+          const g = document.createElementNS(ns, 'g');
+          g.style.cursor = 'pointer';
+          const w = n.type === 'sample' ? 168 : 148;
+          const h = 36;
+          const rect = document.createElementNS(ns, 'rect');
+          rect.setAttribute('x', p.x - w/2); rect.setAttribute('y', p.y - h/2);
+          rect.setAttribute('width', w); rect.setAttribute('height', h); rect.setAttribute('rx', '6');
+          rect.setAttribute('fill', 'var(--surface)');
+          rect.setAttribute('stroke', ACCENTS[n.type] || '#7aa2f7');
+          rect.setAttribute('stroke-width', n.type === 'sample' ? '1.8' : '1.1');
+
+          const stripe = document.createElementNS(ns, 'rect');
+          stripe.setAttribute('x', p.x - w/2); stripe.setAttribute('y', p.y - h/2);
+          stripe.setAttribute('width', '4'); stripe.setAttribute('height', h); stripe.setAttribute('rx', '2');
+          stripe.setAttribute('fill', ACCENTS[n.type] || '#7aa2f7');
+
+          const kTxt = document.createElementNS(ns, 'text');
+          kTxt.setAttribute('x', p.x - w/2 + 11); kTxt.setAttribute('y', p.y - 4);
+          kTxt.setAttribute('fill', ACCENTS[n.type] || '#7aa2f7');
+          kTxt.setAttribute('font-size', '8.5'); kTxt.setAttribute('font-family', 'monospace'); kTxt.setAttribute('font-weight', '600');
+          kTxt.textContent = LABELS[n.type] || n.type;
+
+          const vTxt = document.createElementNS(ns, 'text');
+          vTxt.setAttribute('x', p.x - w/2 + 11); vTxt.setAttribute('y', p.y + 10);
+          vTxt.setAttribute('fill', 'var(--text)');
+          vTxt.setAttribute('font-size', '10.5');
+          const lbl = String(n.label || n.id);
+          vTxt.textContent = lbl.length > 21 ? lbl.slice(0, 19) + '…' : lbl;
+
+          g.appendChild(rect); g.appendChild(stripe); g.appendChild(kTxt); g.appendChild(vTxt);
+          g.addEventListener('click', () => {{
+            const rows = Object.entries(n).map(([k, v]) => `<tr><th style="background:transparent;padding:4px 0;">${{escJs(k)}}</th><td class="mono" style="padding:4px 0 4px 8px;word-break:break-all;">${{escJs(typeof v === 'object' ? JSON.stringify(v) : v)}}</td></tr>`).join('');
+            insp.innerHTML = `<div class="rail-heading" style="padding:0 0 8px;">${{escJs(n.type)}}</div><table><tbody>${{rows}}</tbody></table>`;
+          }});
+          svg.appendChild(g);
+        }});
+      }}
+      render();
     }})();
     </script>"""
+    return html_out, [("sec-graph", "Relations Graph"), ("sec-domains", "Contacted Domains"), ("sec-ips", "IP Addresses"), ("sec-urls", "URLs & Parents"), ("sec-dropped", "Dropped Files"), ("sec-registry", "Persistence Registry")]
 
 
-def _render_behavior_tab(vt: dict[str, Any]) -> str:
+def _render_behavior(vt: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
     beh = vt["behavior"]
     att = beh["mitre_attack"]
-    rel = vt["relations"]
-    bg = rel["behavioral_graph"]
+    bg = vt["relations"]["behavioral_graph"]
 
     att_rows = "".join(
-        f"""<tr>
-          <td><code>{html.escape(str(m.get('technique_id')))}</code></td>
-          <td><strong>{html.escape(str(m.get('technique_name')))}</strong></td>
-          <td>{html.escape(str(m.get('tactic')))}</td>
-          <td><span class="pill">{html.escape(str(m.get('observation_type')))}</span></td>
-          <td>{html.escape(str(m.get('confidence')))}</td>
-          <td style="font-size:12px;">{html.escape('; '.join(m.get('evidence_references') or []))}</td>
-        </tr>"""
+        f"<tr><td class='mono'>{html.escape(str(m.get('technique_id')))}</td><td><strong>{html.escape(str(m.get('technique_name')))}</strong></td><td>{html.escape(str(m.get('tactic')))}</td><td>{html.escape(str(m.get('observation_type')))}</td><td>{html.escape(str(m.get('confidence')))}</td><td style='font-size:12px;'>{html.escape('; '.join(m.get('evidence_references') or []))}</td></tr>"
         for m in (att.get("mappings") or [])
     ) or '<tr><td colspan="6" class="muted">No ATT&amp;CK techniques mapped.</td></tr>'
 
     capa_rows = "".join(
-        f"<tr><td><strong>{html.escape(str(c['name']))}</strong></td><td><code>{html.escape(str(c['namespace']))}</code></td></tr>"
-        for c in beh["capabilities_capa"][:80]
-    ) or '<tr><td colspan="2" class="muted">No CAPA rules matched or CAPA unavailable.</td></tr>'
+        f"<tr><td>{html.escape(str(c['name']))}</td><td class='mono' style='color:var(--text-2);'>{html.escape(str(c['namespace']))}</td></tr>"
+        for c in beh["capabilities_capa"][:100]
+    ) or '<tr><td colspan="2" class="muted">No CAPA capabilities available.</td></tr>'
 
     proc_rows = "".join(
-        f"<tr><td><code>{html.escape(str(p.get('pid')))}</code></td><td><code>{html.escape(str(p.get('ppid')))}</code></td><td><strong>{html.escape(str(p.get('name')))}</strong></td><td><code>{html.escape(str(p.get('command_line')))}</code></td></tr>"
+        f"<tr><td class='mono'>{html.escape(str(p.get('pid')))}</td><td class='mono'>{html.escape(str(p.get('ppid')))}</td><td><strong>{html.escape(str(p.get('name')))}</strong></td><td class='mono'>{html.escape(str(p.get('command_line')))}</td></tr>"
         for p in beh["processes"]
     ) or '<tr><td colspan="4" class="muted">No process execution recorded.</td></tr>'
 
     reg_rows = "".join(
-        f"<tr><td><code>{html.escape(str(r.get('source')))}</code></td><td><code>{html.escape(str(r.get('operation')))}</code></td><td><code>{html.escape(str(r.get('target_object')))}</code></td><td><code>{_esc_blank(r.get('details'))}</code></td></tr>"
-        for r in beh["registry_changes_preview"][:60]
+        f"<tr><td class='mono'>{html.escape(str(r.get('source')))}</td><td class='mono'>{html.escape(str(r.get('operation')))}</td><td class='mono'>{html.escape(str(r.get('target_object')))}</td><td class='mono'>{_esc_blank(r.get('details'))}</td></tr>"
+        for r in beh["registry_changes_preview"][:80]
     ) or '<tr><td colspan="4" class="muted">No non-noise registry events recorded.</td></tr>'
 
-    return f"""
-    <div class="card">
-      <div class="section-title"><span>1. Behavioral Graph Summary (Mermaid Specification)</span><span class="pill">{bg.get('node_count', 0)} nodes / {bg.get('edge_count', 0)} edges</span></div>
-      <pre class="code-box">{html.escape(str(bg.get('mermaid_flowchart') or ''))}</pre>
+    html_out = f"""
+    <div id="sec-flow" class="panel">
+      <div class="panel-head"><span class="panel-title">Behavioral Graph Flowchart</span><span class="panel-note">{bg.get('node_count', 0)} nodes / {bg.get('edge_count', 0)} edges</span></div>
+      <div class="panel-body"><pre class="code-viewer">{html.escape(str(bg.get('mermaid_flowchart') or ''))}</pre></div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>2. MITRE ATT&amp;CK Tactics &amp; Techniques ({att.get('technique_count', 0)})</span></div>
-      <table><thead><tr><th>ID</th><th>Technique</th><th>Tactic</th><th>Observation Type</th><th>Confidence</th><th>Evidence References</th></tr></thead><tbody>{att_rows}</tbody></table>
+    <div id="sec-attack" class="panel">
+      <div class="panel-head"><span class="panel-title">MITRE ATT&amp;CK Tactics &amp; Techniques ({att.get('technique_count', 0)})</span></div>
+      <div class="panel-body flush"><table><thead><tr><th>ID</th><th>Technique</th><th>Tactic</th><th>Type</th><th>Conf</th><th>Evidence References</th></tr></thead><tbody>{att_rows}</tbody></table></div>
     </div>
     <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>3. Capabilities (CAPA — {len(beh['capabilities_capa'])})</span></div>
-        <div style="max-height:320px;overflow-y:auto;"><table><thead><tr><th>Capability</th><th>Namespace</th></tr></thead><tbody>{capa_rows}</tbody></table></div>
-      </div>
-      <div class="card">
-        <div class="section-title"><span>4. Process Tree (Root PID: {_esc(beh['root_sample_pid'])}) &amp; Memory</span></div>
-        <table><thead><tr><th>PID</th><th>PPID</th><th>Name</th><th>Command Line</th></tr></thead><tbody>{proc_rows}</tbody></table>
-        <div class="kv-strip">
-          <div class="kv-item"><div class="k">RAM Samples / Peak</div><div class="v">{html.escape(str(beh['memory']['ram_sample_count']))} / {html.escape(str(beh['memory']['peak_system_memory_used_percent']))}%</div></div>
-          <div class="kv-item"><div class="k">Process Dumps</div><div class="v">{html.escape(str(beh['memory']['process_dump_count']))}</div></div>
-          <div class="kv-item"><div class="k">Full Memory Status</div><div class="v">{html.escape(str(beh['memory']['full_memory_status']))}</div></div>
+      <div id="sec-capa" class="panel">
+        <div class="panel-head">
+          <span class="panel-title">CAPA Capabilities ({len(beh['capabilities_capa'])})</span>
+          <input id="capa-filter" class="filter-input" placeholder="Filter CAPA..." oninput="filterTable('capa-filter', 'capa-tbl')" />
         </div>
+        <div class="panel-body flush" style="max-height:340px;overflow:auto;"><table id="capa-tbl"><thead><tr><th>Rule</th><th>Namespace</th></tr></thead><tbody>{capa_rows}</tbody></table></div>
+      </div>
+      <div id="sec-proc" class="panel">
+        <div class="panel-head"><span class="panel-title">Process Tree (Root PID: {_esc(beh['root_sample_pid'])})</span><span class="panel-note">RAM Peak {html.escape(str(beh['memory']['peak_system_memory_used_percent']))}% · Dumps {html.escape(str(beh['memory']['process_dump_count']))}</span></div>
+        <div class="panel-body flush"><table><thead><tr><th>PID</th><th>PPID</th><th>Name</th><th>Command Line</th></tr></thead><tbody>{proc_rows}</tbody></table></div>
       </div>
     </div>
-    <div class="card">
-      <div class="section-title">
-        <span>5. Registry Actions (Filtered: {beh['registry_changes_filtered_count']} / Raw: {beh['registry_raw_count']})</span>
-        <span class="pill green">Excluded OS/Tcpip noise: {beh['registry_noise_filtered_count']}</span>
-      </div>
-      <div style="font-size:12px;margin-bottom:8px;" class="muted">Filter breakdown: <code>{html.escape(json.dumps(beh['registry_noise_filter_summary']))}</code></div>
-      <div style="max-height:360px;overflow-y:auto;"><table><thead><tr><th>Source</th><th>Operation</th><th>Target Object</th><th>Details</th></tr></thead><tbody>{reg_rows}</tbody></table></div>
+    <div id="sec-reg" class="panel">
+      <div class="panel-head"><span class="panel-title">Registry Actions (Filtered {beh['registry_changes_filtered_count']} / Raw {beh['registry_raw_count']})</span><span class="chip">Noise filtered: {beh['registry_noise_filtered_count']}</span></div>
+      <div class="panel-body flush" style="max-height:360px;overflow:auto;"><table><thead><tr><th>Source</th><th>Operation</th><th>Target</th><th>Details</th></tr></thead><tbody>{reg_rows}</tbody></table></div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>6. Mutexes &amp; Services</span></div>
-      <table><tbody>
-        <tr><th>Mutexes</th><td>{_esc(beh['mutexes'])}</td></tr>
-        <tr><th>Services</th><td>{_esc(beh['services_opened_or_created'])}</td></tr>
-      </tbody></table>
+    <div id="sec-sync" class="panel">
+      <div class="panel-head"><span class="panel-title">Synchronization, Mutexes &amp; Services</span></div>
+      <div class="panel-body flush"><table class="kv-table"><tbody><tr><th>Mutexes</th><td>{_esc(beh['mutexes'])}</td></tr><tr><th>Services</th><td>{_esc(beh['services_opened_or_created'])}</td></tr></tbody></table></div>
     </div>"""
+    return html_out, [("sec-flow", "Behavioral Flow"), ("sec-attack", "MITRE ATT&CK"), ("sec-capa", "CAPA"), ("sec-proc", "Processes & Memory"), ("sec-reg", "Registry Actions"), ("sec-sync", "Mutexes & Services")]
 
 
-def _render_community_tab(vt: dict[str, Any]) -> str:
+def _render_community(vt: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
     comm = vt["community"]
     fam = comm["family_attribution"]
     gh_fn = comm["ghidra_c2_and_crypto_conclusions"]
 
-    ev_items = []
-    for cand in fam.get("candidates") or []:
-        ev_items.extend(f"<li><strong>[{html.escape(str(cand['family']))}]</strong> {html.escape(e)}</li>" for e in (cand.get("matched_evidence") or []))
+    fam_rows = []
+    for c in fam.get("candidates") or []:
+        for ev in c.get("matched_evidence") or []:
+            fam_rows.append(f"<li><strong class='mono'>[{html.escape(str(c['family']))}]</strong> {html.escape(ev)}</li>")
 
-    gh_html = '<div class="notice warn">Ghidra C2/config-encryption conclusions unavailable for this job.</div>'
     if gh_fn.get("available"):
-        c2_rows = "".join(f"<li><code>{html.escape(str(f['name']))}@{html.escape(str(f['entry']))}</code> — {html.escape(str(f['status']))} ({html.escape('; '.join(f.get('evidence') or []))})</li>" for f in (gh_fn.get("c2_candidate_functions") or []))
-        cry_rows = "".join(f"<li><code>{html.escape(str(f['name']))}@{html.escape(str(f['entry']))}</code> — {html.escape(str(f['status']))} ({html.escape('; '.join(f.get('evidence') or []))})</li>" for f in (gh_fn.get("config_encryption_candidate_functions") or []))
-        gh_html = f"<p><strong>C2 Candidates:</strong></p><ul>{c2_rows or '<li class=muted>None</li>'}</ul><p><strong>Config Encryption Candidates:</strong></p><ul>{cry_rows or '<li class=muted>None</li>'}</ul>"
+        c2_li = "".join(f"<li><code style='margin-right:6px;'>{html.escape(str(f['name']))}@{html.escape(str(f['entry']))}</code> {html.escape(str(f['status']))}</li>" for f in (gh_fn.get("c2_candidate_functions") or []))
+        cry_li = "".join(f"<li><code style='margin-right:6px;'>{html.escape(str(f['name']))}@{html.escape(str(f['entry']))}</code> {html.escape(str(f['status']))}</li>" for f in (gh_fn.get("config_encryption_candidate_functions") or []))
+        gh_html = f"<div><strong>C2 Candidates:</strong><ul>{c2_li or '<li class=muted>None</li>'}</ul><strong>Config Encryption Candidates:</strong><ul>{cry_li or '<li class=muted>None</li>'}</ul></div>"
+    else:
+        gh_html = f"<div class='quiet-banner warn'>Ghidra C2/crypto conclusions unavailable: {_esc(gh_fn.get('reason'))}</div>"
 
-    return f"""
+    html_out = f"""
     <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>1. Code-Based Malware Family Attribution</span><span class="pill">{html.escape(str(fam.get('source')))}</span></div>
-        <p><strong>Detected Family:</strong> <code>{_esc(fam.get('detected_family'))}</code> &bull; <strong>Category:</strong> {html.escape(str(fam.get('family_category')))} &bull; <strong>Confidence:</strong> {html.escape(str(fam.get('confidence')))}</p>
-        <p class="muted">{html.escape(str(fam.get('limitation')))}</p>
-        <ul>{''.join(ev_items) or '<li class="muted">No specific family signature matched.</li>'}</ul>
+      <div id="sec-family" class="panel">
+        <div class="panel-head"><span class="panel-title">Code-Based Family Attribution</span><span class="chip">{html.escape(str(fam.get('source')))}</span></div>
+        <div class="panel-body">
+          <div style="margin-bottom:8px;"><strong>{_esc(fam.get('detected_family'))}</strong> · {html.escape(str(fam.get('family_category')))} (conf={html.escape(str(fam.get('confidence')))})</div>
+          <div class="panel-note" style="margin-bottom:8px;">{html.escape(str(fam.get('limitation')))}</div>
+          <ul style="margin:0;padding-left:18px;">{''.join(fam_rows) or '<li class="muted">No specific family signature matched.</li>'}</ul>
+        </div>
       </div>
-      <div class="card">
-        <div class="section-title"><span>2. Ghidra Function-Level C2 &amp; Encryption Conclusions</span></div>
-        {gh_html}
+      <div id="sec-ghconclusion" class="panel">
+        <div class="panel-head"><span class="panel-title">Ghidra Function Conclusions</span></div>
+        <div class="panel-body">{gh_html}</div>
       </div>
     </div>
-    <div class="card">
-      <div class="section-title"><span>3. Raw MalBox Report Markdown &amp; Error Log</span><span>Crowdsourced VT Votes: {_esc(comm['crowdsourced_comments'])}</span></div>
-      <details open><summary>report.md</summary><pre class="code-box">{html.escape(comm['malbox_report_markdown'] or 'No report.md available')}</pre></details>
-      <details><summary>logs/errors.log</summary><pre class="code-box">{html.escape(comm['errors_log'] or 'No errors recorded.')}</pre></details>
+    <div id="sec-raw" class="panel">
+      <div class="panel-head"><span class="panel-title">Raw report.md &amp; logs/errors.log</span><span class="panel-note">Cloud VT Votes: {_esc(comm['crowdsourced_comments'])}</span></div>
+      <div class="panel-body">
+        <details open><summary>report.md</summary><pre class="code-viewer" style="margin-top:8px;">{html.escape(comm['malbox_report_markdown'] or 'Unavailable')}</pre></details>
+        <details style="margin-top:10px;"><summary>logs/errors.log</summary><pre class="code-viewer" style="margin-top:8px;">{html.escape(comm['errors_log'] or 'No errors recorded.')}</pre></details>
+      </div>
     </div>"""
+    return html_out, [("sec-family", "Family Attribution"), ("sec-ghconclusion", "Ghidra Conclusions"), ("sec-raw", "Raw Report & Logs")]
 
 
-def render_vt_file_page(vt: dict[str, Any], tab: str, sibling_jobs: list[dict[str, Any]], evidence_dir: Path) -> str:
-    header_html = _render_file_header_and_tabs(vt, tab, sibling_jobs)
+def render_vt_file_page(
+    vt: dict[str, Any],
+    tab: str,
+    sibling_jobs: list[dict[str, Any]],
+    all_jobs: list[dict[str, Any]],
+    evidence_dir: Path,
+) -> str:
+    header_html = _render_file_header(vt, tab, sibling_jobs)
     if tab == "detection":
-        tab_html = _render_detection_tab(vt)
+        tab_html, outline = _render_detection(vt)
     elif tab == "details":
-        tab_html = _render_details_tab(vt)
+        tab_html, outline = _render_details(vt)
     elif tab == "relations":
-        tab_html = _render_relations_tab(vt)
+        tab_html, outline = _render_relations(vt)
     elif tab == "behavior":
-        tab_html = _render_behavior_tab(vt)
+        tab_html, outline = _render_behavior(vt)
     else:
-        tab_html = _render_community_tab(vt)
+        tab_html, outline = _render_community(vt)
 
-    title = f"{vt['sha256'][:12]} ({tab.title()})"
-    return _page_shell(
-        title=title,
+    sha = vt["sha256"] or vt["job_id"]
+    qp = f"?job_id={quote(vt['job_id'])}"
+    actions = f'<a class="btn" href="/api/file/{quote(sha)}{qp}">JSON</a><a class="btn" href="/api/file/{quote(sha)}/report.md{qp}">Markdown</a>'
+    return _app_shell(
+        title=f"{sha[:12]} · {tab.title()}",
+        breadcrumb=f"{vt['header']['filename'] or sha[:12]} · {tab}",
         evidence_dir=evidence_dir,
+        jobs=all_jobs,
+        active_job_id=vt["job_id"],
+        active_tab=tab,
+        outline_items=outline,
         search_query=vt["sha256"],
-        body_html=header_html + tab_html,
+        top_actions_html=actions,
+        main_html=header_html + tab_html,
     )
 
 
-def resolve_job_for_sha(evidence_dir: Path, sha_or_id: str, requested_job_id: str | None = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def resolve_job_for_sha(evidence_dir: Path, sha_or_id: str, requested_job_id: str | None = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
     jobs = list_evidence_jobs(evidence_dir)
     needle = sha_or_id.strip().lower()
     siblings = [j for j in jobs if j["sha256"] == needle or j["job_id"].lower() == needle]
     if not siblings:
-        return None, []
+        return None, [], jobs
     if requested_job_id:
         for j in siblings:
             if j["job_id"] == requested_job_id:
-                return j, siblings
-    return siblings[0], siblings
+                return j, siblings, jobs
+    return siblings[0], siblings, jobs
 
 
 class MalboxReportHandler(BaseHTTPRequestHandler):
@@ -1014,13 +1313,11 @@ class MalboxReportHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/file/"):
-            rest = path[len("/api/file/"):]
-            parts = [p for p in rest.split("/") if p]
+            parts = [p for p in path[len("/api/file/"):].split("/") if p]
             if not parts:
                 self._send_bytes(b'{"error":"missing sha256"}', "application/json", HTTPStatus.BAD_REQUEST)
                 return
-            sha_part = parts[0]
-            job_entry, _ = resolve_job_for_sha(self.evidence_dir, sha_part, req_job)
+            job_entry, _, _ = resolve_job_for_sha(self.evidence_dir, parts[0], req_job)
             if not job_entry:
                 self._send_bytes(b'{"error":"not found"}', "application/json", HTTPStatus.NOT_FOUND)
                 return
@@ -1029,13 +1326,11 @@ class MalboxReportHandler(BaseHTTPRequestHandler):
                 md_bytes = render_vt_report_markdown(vt).encode("utf-8")
                 self._send_bytes(md_bytes, "text/markdown; charset=utf-8", filename=f"{vt['sha256'] or vt['job_id']}.md")
                 return
-            json_bytes = json.dumps(vt, indent=2).encode("utf-8")
-            self._send_bytes(json_bytes, "application/json; charset=utf-8")
+            self._send_bytes(json.dumps(vt, indent=2).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if path.startswith("/gui/file/"):
-            rest = path[len("/gui/file/"):]
-            parts = [p for p in rest.split("/") if p]
+            parts = [p for p in path[len("/gui/file/"):].split("/") if p]
             if not parts:
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", "/")
@@ -1045,25 +1340,39 @@ class MalboxReportHandler(BaseHTTPRequestHandler):
             tab = parts[1].lower() if len(parts) > 1 else "detection"
             if tab not in VALID_TABS:
                 tab = "detection"
-            job_entry, siblings = resolve_job_for_sha(self.evidence_dir, sha_part, req_job)
+            job_entry, siblings, all_jobs = resolve_job_for_sha(self.evidence_dir, sha_part, req_job)
             if not job_entry:
-                not_found_html = _page_shell(
-                    title="SHA-256 Not Found",
+                not_found = _app_shell(
+                    title="Not Found",
+                    breadcrumb="not found",
                     evidence_dir=self.evidence_dir,
+                    jobs=all_jobs,
+                    active_job_id=None,
+                    active_tab="relations",
+                    outline_items=[],
                     search_query=sha_part,
-                    body_html=f'<div class="card"><h3>SHA-256 not found in local evidence</h3><p>No bundle matched <code>{html.escape(sha_part)}</code> under <code>{html.escape(str(self.evidence_dir))}</code>.</p><a href="/">Back to Index</a></div>',
+                    top_actions_html="",
+                    main_html=f'<div class="panel"><div class="panel-body"><strong>SHA-256 not found:</strong> <code>{html.escape(sha_part)}</code><br><br><a href="/">Back to Evidence Index</a></div></div>',
                 )
-                self._send_html(not_found_html, HTTPStatus.NOT_FOUND)
+                self._send_html(not_found, HTTPStatus.NOT_FOUND)
                 return
             vt = build_vt_sha256_report(Path(job_entry["path"]))
-            self._send_html(render_vt_file_page(vt, tab, siblings, self.evidence_dir))
+            self._send_html(render_vt_file_page(vt, tab, siblings, all_jobs, self.evidence_dir))
             return
 
+        jobs = list_evidence_jobs(self.evidence_dir)
         self._send_html(
-            _page_shell(
-                title="Not Found",
+            _app_shell(
+                title="404",
+                breadcrumb="404",
                 evidence_dir=self.evidence_dir,
-                body_html='<div class="card"><h3>Page not found</h3><a href="/">Back to Evidence Index</a></div>',
+                jobs=jobs,
+                active_job_id=None,
+                active_tab="relations",
+                outline_items=[],
+                search_query="",
+                top_actions_html="",
+                main_html='<div class="panel"><div class="panel-body">Page not found. <a href="/">Return to index</a>.</div></div>',
             ),
             HTTPStatus.NOT_FOUND,
         )
@@ -1078,15 +1387,15 @@ def create_server(host: str = "127.0.0.1", port: int = 8050, evidence_dir: Path 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Start simple unauthenticated VirusTotal-style localhost report viewer.")
+    parser = argparse.ArgumentParser(description="Start Antigravity-inspired VirusTotal localhost evidence viewer.")
     parser.add_argument("--evidence-dir", type=Path, default=DEFAULT_EVIDENCE_DIR, help="Evidence folder (default: /home/kali/malbox-evidence)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8050, help="Listen port (default: 8050)")
     args = parser.parse_args()
 
     srv = create_server(host=args.host, port=args.port, evidence_dir=args.evidence_dir)
-    print(f"[MALBOX-WEB] Serving VirusTotal-style SHA-256 reports at http://{args.host}:{args.port}/")
-    print(f"[MALBOX-WEB] Reading evidence from: {args.evidence_dir.resolve()}")
+    print(f"[MALBOX-WEB] Serving VirusTotal-aligned SHA-256 reports at http://{args.host}:{args.port}/")
+    print(f"[MALBOX-WEB] Evidence source: {args.evidence_dir.resolve()}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
